@@ -1,0 +1,7 @@
+{
+  "name": "Auterva Android release",
+  "description": "Сборка, проверка подписи, контрольные суммы, Sigstore и GitHub Release через общий workflow Auterva.",
+  "iconName": "android-release",
+  "categories": ["Java", "Kotlin"],
+  "filePatterns": ["^build\\.gradle(\\.kts)?$", "^settings\\.gradle(\\.kts)?$"]
+}

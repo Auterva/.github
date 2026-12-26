@@ -1,0 +1,135 @@
+# Выпуск Android-приложений Auterva
+
+Один общий workflow — [`.github/workflows/android-release.yml`](../.github/workflows/android-release.yml).
+Каждое приложение подключает его одной задачей и своим сборочным скриптом.
+
+## Как устроено
+
+| Где | Что |
+|---|---|
+| `Auterva/<app>` (приватный) | код, `scripts/build-android.sh`, workflow-вызов, секреты подписи |
+| `Auterva/<app>-releases` (публичный) | только релизы: APK, AAB, `SHA256SUMS.txt`, `<app>-site-update.json`, подписи Sigstore; README с отпечатком сертификата |
+| `Auterva/.github` (публичный) | этот workflow, шаблоны, `SECURITY.md`, профиль организации |
+
+Тег `vX.Y.Z` в репозитории приложения → сборка → проверки → релиз `vX.Y.Z` в `<app>-releases`.
+
+## Подключить приложение
+
+1. Скопировать [`workflow-templates/android-release.yml`](../workflow-templates/android-release.yml)
+   в `.github/workflows/` приложения (или «Actions → New workflow → Auterva Android release») и заменить `CHANGE-ME`.
+2. Написать `scripts/build-android.sh` по договору ниже. Им же собирать локально.
+3. Завести секреты репозитория (Settings → Secrets and variables → Actions):
+
+   | Секрет | Что |
+   |---|---|
+   | `ANDROID_KEYSTORE_BASE64` | `base64 -w0 app.keystore` |
+   | `ANDROID_KEYSTORE_PASSWORD` | пароль keystore |
+   | `ANDROID_KEY_ALIAS` | alias ключа |
+   | `ANDROID_KEY_PASSWORD` | пароль ключа, если отличается от пароля keystore |
+   | `RELEASE_APP_ID`, `RELEASE_APP_PRIVATE_KEY` | GitHub App организации с правом `contents: write` в `<app>-releases` |
+   | `RELEASE_TOKEN` | вместо GitHub App — fine-grained токен с тем же правом |
+
+4. Создать публичный `Auterva/<app>-releases` с README (отпечаток сертификата, как проверить, Obtainium).
+
+## Параметры
+
+| Параметр | По умолчанию | Что |
+|---|---|---|
+| `app-name` | — | имя в файлах: `<app>-X.Y.Z.apk` |
+| `app-title` | `app-name` | заголовок релиза |
+| `application-id` | — | обязан совпасть с пакетом APK |
+| `version-name` | из тега | `X.Y.Z[-pre]`; при запуске из тега обязан совпасть с ним |
+| `version-code` | `MAJOR*10000 + MINOR*100 + PATCH` | обязан расти: публикация сверяет с последним релизом |
+| `cert-sha256` | — | ожидаемый отпечаток; keystore, APK и AAB сверяются с ним |
+| `build-script` | `scripts/build-android.sh` | путь относительно `working-directory` |
+| `working-directory` | `.` | |
+| `java-version` | `17` | Temurin |
+| `node-version` | пусто | поставить Node.js (Capacitor) |
+| `release-repository` | этот репозиторий | `owner/name` |
+| `publish` / `draft` | `false` / `false` | версия с `-pre` публикуется как pre-release |
+| `notes-file` | пусто | заметки ru/en; к ним добавляется блок проверки |
+
+Выходы: `version-name`, `version-code`, `apk-name`, `apk-sha256`, `cert-sha256`, `artifact-name`, `release-url`.
+
+## Договор со сборочным скриптом
+
+Workflow запускает `bash <build-script>` из `working-directory` с переменными:
+
+| Переменная | Что |
+|---|---|
+| `ANDROID_VERSION_NAME`, `ANDROID_VERSION_CODE` | версия, которую надо зашить в APK/AAB |
+| `ANDROID_KEYSTORE_FILE` | путь к keystore (файл удаляется сразу после сборки) |
+| `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` | подпись |
+| `ANDROID_OUTPUT_DIR` | куда положить результат |
+
+Результат: **ровно один** подписанный `.apk` (раздача с сайта, канал `site`) и не больше одного `.aab` (Google Play)
+в `ANDROID_OUTPUT_DIR`. Пример — [`tests/fixtures/android-hello`](../tests/fixtures/android-hello).
+
+Локально тот же скрипт запускается с теми же переменными (keystore — из KeePass).
+
+## Что проверяется до публикации
+
+- версия в формате SemVer, тег совпадает с версией, `versionCode` в пределах и больше, чем у последнего релиза;
+- keystore открывается, alias — приватный ключ, не отладочный, отпечаток совпадает с `cert-sha256`;
+- APK подписан схемой v2/v3, один подписант, тот же сертификат; пакет, `versionCode`, `versionName` совпадают; не debuggable;
+- AAB подписан тем же сертификатом;
+- релиз с этим тегом ещё не существует (перезапись запрещена).
+
+## Что попадает в релиз
+
+- `<app>-X.Y.Z.apk`, `<app>-X.Y.Z.aab`;
+- `<app>-site-update.json` — для проверки обновлений приложением с сайта (DST-32), `schemaVersion: 1`:
+  `applicationId`, `channel: "site"`, `versionCode`, `versionName`, `apkAssetName`, `sha256`;
+- `SHA256SUMS.txt`;
+- `*.sigstore.json` — подпись Sigstore (keyless, сертификат выдан на этот workflow) для каждого файла;
+- в публичных репозиториях — ещё attestation GitHub (`gh attestation verify`).
+  Для приватных репозиториев на тарифе Free attestation GitHub недоступен, поэтому основной способ — Sigstore.
+  Запись о подписи попадает в публичный журнал Rekor, в ней видны имя репозитория и тег.
+
+## Verifying a download
+
+Проверка скачанного APK:
+
+```sh
+# 1. Контрольная сумма
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# 2. Сертификат подписи: SHA-256 должен совпасть с отпечатком из README репозитория релизов
+apksigner verify --print-certs dostato-1.0.0.apk
+
+# 3. Файл собран общим workflow Auterva на GitHub Actions
+cosign verify-blob --bundle dostato-1.0.0.apk.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '(?i)^https://github\.com/auterva/\.github/\.github/workflows/android-release\.yml@' \
+  dostato-1.0.0.apk
+```
+
+На телефоне сертификат показывает, например, [AppVerifier](https://github.com/soupslurpr/AppVerifier).
+
+### Obtainium
+
+Добавить источник `https://github.com/Auterva/<app>-releases`. В релизе один APK, поэтому фильтр не нужен;
+подпись обновления сверяет с установленной версией сам Android при установке.
+
+## Ключи подписи
+
+- Свой keystore на каждое приложение: PKCS12, RSA 4096 (или EC P-256), срок ≥ 25 лет (`-validity 10000`).
+- Хранение: KeePass `~/OneDrive/keebase.kdbx` (keystore вложением, пароли) + резервная копия вне машины.
+  В CI — только секреты Actions; в git — никогда.
+- Отпечаток SHA-256 публикуется в README `<app>-releases` и на сайте продукта.
+
+```sh
+keytool -genkeypair -storetype PKCS12 -keystore dostato.keystore -alias dostato \
+  -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=Auterva, O=Auterva"
+keytool -list -v -keystore dostato.keystore -alias dostato | grep SHA256
+```
+
+## Самопроверка
+
+[`selftest-android.yml`](../.github/workflows/selftest-android.yml) на каждое изменение workflow собирает тестовое приложение
+с одноразовым ключом, публикует черновик релиза, проверяет суммы, подпись APK, метаданные, Sigstore и attestation,
+затем удаляет черновик.
+
+## Версии workflow
+
+Приложения подключают `@v1`. Несовместимые изменения — новый тег `v2`; `v1` двигается только на совместимые правки.

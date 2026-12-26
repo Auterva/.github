@@ -1,0 +1,138 @@
+# Самопроверка android-release.yml на тестовом приложении tests/fixtures/android-hello:
+# одноразовый ключ → сборка и подпись через общий workflow → черновик релиза в этом репозитории →
+# проверка файлов так, как проверит пользователь → удаление черновика.
+name: Selftest android-release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/android-release.yml
+      - .github/workflows/selftest-android.yml
+      - tests/fixtures/android-hello/**
+  pull_request:
+    paths:
+      - .github/workflows/android-release.yml
+      - .github/workflows/selftest-android.yml
+      - tests/fixtures/android-hello/**
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: selftest-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  keygen:
+    name: Одноразовый ключ подписи
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      keystore: ${{ steps.key.outputs.keystore }}
+      password: ${{ steps.key.outputs.password }}
+      cert-sha256: ${{ steps.key.outputs.cert-sha256 }}
+    steps:
+      - name: Создать keystore (только для этого прогона)
+        id: key
+        run: |
+          set -euo pipefail
+          password="$(openssl rand -hex 16)"
+          keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$RUNNER_TEMP/selftest.p12" \
+            -alias selftest -keyalg EC -groupname secp256r1 -sigalg SHA256withECDSA -validity 9200 \
+            -dname "CN=Auterva selftest, O=Auterva" -storepass "$password" -keypass "$password"
+          cert="$(keytool -list -v -keystore "$RUNNER_TEMP/selftest.p12" -storepass "$password" -alias selftest \
+            | grep -m1 -E '^\s*SHA256:' | sed -E 's/^\s*SHA256:\s*//')"
+          {
+            echo "keystore=$(base64 -w0 "$RUNNER_TEMP/selftest.p12")"
+            echo "password=$password"
+            echo "cert-sha256=$cert"
+          } >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Общий workflow
+    needs: keygen
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/android-release.yml
+    with:
+      app-name: hello
+      app-title: Auterva Hello (selftest)
+      application-id: com.auterva.hello
+      version-name: 0.1.${{ github.run_number }}
+      cert-sha256: ${{ needs.keygen.outputs.cert-sha256 }}
+      working-directory: tests/fixtures/android-hello
+      publish: ${{ github.event_name != 'pull_request' }}
+      draft: true
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ needs.keygen.outputs.keystore }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ needs.keygen.outputs.password }}
+      ANDROID_KEY_ALIAS: selftest
+
+  verify:
+    name: Проверить как пользователь
+    needs: [keygen, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      APK: ${{ needs.release.outputs.apk-name }}
+      VERSION_NAME: ${{ needs.release.outputs.version-name }}
+      VERSION_CODE: ${{ needs.release.outputs.version-code }}
+      CERT: ${{ needs.release.outputs.cert-sha256 }}
+    steps:
+      - name: Скачать файлы выпуска
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.release.outputs.artifact-name }}
+          path: dist
+
+      - name: Установить cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Суммы, подпись APK, метаданные, Sigstore, attestation
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          ls -la
+          sha256sum -c --strict SHA256SUMS.txt
+
+          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          "$build_tools/apksigner" verify --print-certs "$APK" | tee apksigner.txt
+          want="$(tr -d ':' <<<"$CERT" | tr '[:upper:]' '[:lower:]')"
+          grep -q "certificate SHA-256 digest: $want" apksigner.txt
+
+          meta=hello-site-update.json
+          jq -e --arg apk "$APK" --arg v "$VERSION_NAME" --argjson c "$VERSION_CODE" \
+            --arg sha "$(sha256sum "$APK" | awk '{print $1}')" \
+            '.schemaVersion == 1 and .applicationId == "com.auterva.hello" and .channel == "site"
+             and .versionName == $v and .versionCode == $c and .apkAssetName == $apk and .sha256 == $sha' "$meta"
+
+          for file in "$APK" hello-*.aab "$meta" SHA256SUMS.txt; do
+            cosign verify-blob --bundle "$file.sigstore.json" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity-regexp '(?i)^https://github\.com/auterva/\.github/\.github/workflows/android-release\.yml@' \
+              "$file"
+          done
+
+          gh attestation verify "$APK" --repo "$GITHUB_REPOSITORY"
+
+      - name: Проверить черновик релиза и удалить его
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          tag="v$VERSION_NAME"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets,body > release.json
+          jq -e '.isDraft == true' release.json
+          for name in "$APK" hello-site-update.json SHA256SUMS.txt "$APK.sigstore.json"; do
+            jq -e --arg n "$name" '[.assets[].name] | index($n) != null' release.json >/dev/null \
+              || { echo "::error::В релизе нет $name"; exit 1; }
+          done
+          jq -e --arg c "$CERT" '.body | contains($c)' release.json >/dev/null
+          gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+

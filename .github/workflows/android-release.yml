@@ -1,0 +1,526 @@
+# Общая сборка и выпуск Android-приложений Auterva.
+#
+# Приложение подключает его одной задачей (пример — workflow-templates/android-release.yml):
+#
+#   jobs:
+#     release:
+#       uses: Auterva/.github/.github/workflows/android-release.yml@v1
+#       with:
+#         app-name: dostato
+#         application-id: com.dostato.app
+#         cert-sha256: "AB:CD:…"
+#         release-repository: Auterva/dostato-releases
+#         publish: true
+#       secrets: inherit
+#
+# Что делает: проверяет версию и ключ, вызывает сборочный скрипт приложения (тот же, что локально),
+# проверяет подпись, пакет и версию готового APK/AAB, считает SHA-256, пишет <app>-site-update.json,
+# подписывает файлы Sigstore (и attestation GitHub в публичных репозиториях), публикует GitHub Release.
+# Договор со сборочным скриптом и проверка пользователем — docs/android-release.md.
+
+name: Android release (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: Короткое имя приложения в именах файлов (строчные латинские буквы, цифры, дефис), например dostato
+        type: string
+        required: true
+      app-title:
+        description: Название в заголовке релиза; по умолчанию app-name
+        type: string
+        default: ''
+      application-id:
+        description: applicationId, который обязан быть у готового APK
+        type: string
+        required: true
+      version-name:
+        description: Версия X.Y.Z[-pre]; по умолчанию берётся из тега vX.Y.Z
+        type: string
+        default: ''
+      version-code:
+        description: versionCode; 0 — вычислить как MAJOR*10000 + MINOR*100 + PATCH
+        type: number
+        default: 0
+      cert-sha256:
+        description: Ожидаемый SHA-256 отпечаток сертификата подписи (с двоеточиями или без)
+        type: string
+        required: true
+      build-script:
+        description: Сборочный скрипт относительно working-directory
+        type: string
+        default: scripts/build-android.sh
+      working-directory:
+        description: Папка Android-проекта или корня приложения
+        type: string
+        default: .
+      java-version:
+        description: Версия JDK (Temurin)
+        type: string
+        default: '17'
+      node-version:
+        description: Версия Node.js, если сборке нужен веб (Capacitor); пусто — не ставить
+        type: string
+        default: ''
+      release-repository:
+        description: Куда публиковать релиз (owner/name); пусто — этот же репозиторий
+        type: string
+        default: ''
+      publish:
+        description: Публиковать GitHub Release (иначе только артефакты прогона)
+        type: boolean
+        default: false
+      draft:
+        description: Публиковать черновиком
+        type: boolean
+        default: false
+      notes-file:
+        description: Файл заметок к выпуску (ru/en) относительно корня репозитория; пусто — короткие заметки по умолчанию
+        type: string
+        default: ''
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        description: Keystore приложения в base64
+        required: true
+      ANDROID_KEYSTORE_PASSWORD:
+        description: Пароль keystore
+        required: true
+      ANDROID_KEY_ALIAS:
+        description: Alias ключа подписи
+        required: true
+      ANDROID_KEY_PASSWORD:
+        description: Пароль ключа; пусто — как у keystore
+        required: false
+      RELEASE_APP_ID:
+        description: ID GitHub App для публикации в другой репозиторий
+        required: false
+      RELEASE_APP_PRIVATE_KEY:
+        description: Приватный ключ этого GitHub App
+        required: false
+      RELEASE_TOKEN:
+        description: Токен с правом contents:write в release-repository (если нет GitHub App)
+        required: false
+    outputs:
+      version-name:
+        description: Версия выпуска
+        value: ${{ jobs.build.outputs.version-name }}
+      version-code:
+        description: versionCode выпуска
+        value: ${{ jobs.build.outputs.version-code }}
+      apk-name:
+        description: Имя файла APK
+        value: ${{ jobs.build.outputs.apk-name }}
+      apk-sha256:
+        description: SHA-256 файла APK
+        value: ${{ jobs.build.outputs.apk-sha256 }}
+      cert-sha256:
+        description: SHA-256 отпечаток сертификата подписи (AA:BB:…)
+        value: ${{ jobs.build.outputs.cert-sha256 }}
+      artifact-name:
+        description: Имя артефакта прогона с файлами выпуска
+        value: ${{ jobs.build.outputs.artifact-name }}
+      release-url:
+        description: Ссылка на опубликованный релиз
+        value: ${{ jobs.publish.outputs.release-url }}
+
+permissions: {}
+
+jobs:
+  build:
+    name: Собрать, проверить и подписать
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      version-name: ${{ steps.version.outputs.version-name }}
+      version-code: ${{ steps.version.outputs.version-code }}
+      apk-name: ${{ steps.dist.outputs.apk-name }}
+      apk-sha256: ${{ steps.dist.outputs.apk-sha256 }}
+      cert-sha256: ${{ steps.version.outputs.cert-sha256 }}
+      artifact-name: ${{ steps.dist.outputs.artifact-name }}
+    steps:
+      - name: Получить код
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Проверить параметры и версию
+        id: version
+        env:
+          APP_NAME: ${{ inputs.app-name }}
+          APPLICATION_ID: ${{ inputs.application-id }}
+          INPUT_VERSION_NAME: ${{ inputs.version-name }}
+          INPUT_VERSION_CODE: ${{ inputs.version-code }}
+          INPUT_CERT_SHA256: ${{ inputs.cert-sha256 }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+          BUILD_SCRIPT: ${{ inputs.build-script }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          [[ "$APP_NAME" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || fail "app-name «$APP_NAME»: только строчные латинские буквы, цифры и дефис."
+          [[ "$APPLICATION_ID" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$ ]] || fail "application-id «$APPLICATION_ID» не похож на имя пакета Android."
+
+          version_name="$INPUT_VERSION_NAME"
+          if [[ -z "$version_name" ]]; then
+            [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]] || fail "version-name не задан, а запуск не из тега vX.Y.Z."
+            version_name="${GITHUB_REF_NAME#v}"
+          fi
+          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+          [[ "$version_name" =~ $semver ]] || fail "Версия «$version_name» не в формате X.Y.Z[-pre]."
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version_name" ]]; then
+            fail "Тег $GITHUB_REF_NAME не совпадает с версией v$version_name."
+          fi
+
+          version_code="$INPUT_VERSION_CODE"
+          if [[ "$version_code" == 0 ]]; then
+            core="${version_name%%-*}"
+            IFS=. read -r major minor patch <<<"$core"
+            (( minor < 100 && patch < 100 )) || fail "Не могу вычислить versionCode из $version_name: MINOR и PATCH должны быть меньше 100, задайте version-code явно."
+            version_code=$(( major * 10000 + minor * 100 + patch ))
+          fi
+          if ! [[ "$version_code" =~ ^[1-9][0-9]{0,9}$ ]] || (( version_code > 2100000000 )); then
+            fail "versionCode $version_code вне 1…2100000000."
+          fi
+
+          cert="$(tr -d ':[:space:]' <<<"$INPUT_CERT_SHA256" | tr '[:lower:]' '[:upper:]')"
+          [[ "$cert" =~ ^[0-9A-F]{64}$ ]] || fail "cert-sha256 должен содержать 64 шестнадцатеричных знака."
+          cert_colon="$(sed 's/../&:/g; s/:$//' <<<"$cert")"
+
+          case "$WORKING_DIRECTORY/$BUILD_SCRIPT" in
+            /*|*..*) fail "working-directory и build-script должны быть путями внутри репозитория без «..».";;
+          esac
+          [[ -f "$WORKING_DIRECTORY/$BUILD_SCRIPT" ]] || fail "Сборочный скрипт $WORKING_DIRECTORY/$BUILD_SCRIPT не найден."
+
+          {
+            echo "version-name=$version_name"
+            echo "version-code=$version_code"
+            echo "cert-sha256=$cert_colon"
+          } >> "$GITHUB_OUTPUT"
+          echo "Версия $version_name ($version_code), ожидаемый сертификат $cert_colon"
+
+      - name: Установить JDK ${{ inputs.java-version }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+
+      - name: Установить Node.js ${{ inputs.node-version }}
+        if: inputs.node-version != ''
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Разложить keystore и сверить сертификат
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_CERT: ${{ steps.version.outputs.cert-sha256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keystore="$RUNNER_TEMP/release.keystore"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$keystore"
+          key_password="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+          echo "::add-mask::$key_password"
+
+          listing="$(keytool -list -v -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS")" \
+            || { echo "::error::Keystore не открылся или alias не найден."; exit 1; }
+          grep -q 'Entry type: PrivateKeyEntry' <<<"$listing" || { echo "::error::Alias не содержит приватного ключа."; exit 1; }
+          if grep -qi 'CN=Android Debug' <<<"$listing"; then echo "::error::Отладочный ключ для выпуска запрещён."; exit 1; fi
+          actual="$(grep -m1 -E '^\s*SHA256:' <<<"$listing" | sed -E 's/^\s*SHA256:\s*//' | tr '[:lower:]' '[:upper:]')"
+          if [[ "$actual" != "$EXPECTED_CERT" ]]; then
+            echo "::error::Сертификат в keystore ($actual) не совпадает с cert-sha256 ($EXPECTED_CERT)."
+            exit 1
+          fi
+
+          {
+            echo "ANDROID_KEYSTORE_FILE=$keystore"
+            echo "ANDROID_KEY_PASSWORD=$key_password"
+          } >> "$GITHUB_ENV"
+          echo "Сертификат совпал: $actual"
+
+      - name: Собрать (${{ inputs.build-script }})
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          ANDROID_VERSION_NAME: ${{ steps.version.outputs.version-name }}
+          ANDROID_VERSION_CODE: ${{ steps.version.outputs.version-code }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          BUILD_SCRIPT: ${{ inputs.build-script }}
+        run: |
+          set -euo pipefail
+          export ANDROID_OUTPUT_DIR="$RUNNER_TEMP/android-out"
+          rm -rf "$ANDROID_OUTPUT_DIR" && mkdir -p "$ANDROID_OUTPUT_DIR"
+          bash "$BUILD_SCRIPT"
+
+      - name: Удалить keystore с раннера
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
+
+      - name: Проверить APK/AAB, посчитать суммы, написать метаданные
+        id: dist
+        env:
+          APP_NAME: ${{ inputs.app-name }}
+          APPLICATION_ID: ${{ inputs.application-id }}
+          VERSION_NAME: ${{ steps.version.outputs.version-name }}
+          VERSION_CODE: ${{ steps.version.outputs.version-code }}
+          EXPECTED_CERT: ${{ steps.version.outputs.cert-sha256 }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          fail() { echo "::error::$1"; exit 1; }
+          out="$RUNNER_TEMP/android-out"
+          apks=("$out"/*.apk)
+          aabs=("$out"/*.aab)
+          (( ${#apks[@]} == 1 )) || fail "Сборочный скрипт должен положить ровно один .apk в ANDROID_OUTPUT_DIR, найдено ${#apks[@]}."
+          (( ${#aabs[@]} <= 1 )) || fail "Найдено больше одного .aab: ${#aabs[@]}."
+
+          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          [[ -x "$build_tools/apksigner" ]] || fail "apksigner не найден в $ANDROID_HOME/build-tools."
+          expected_hex="$(tr -d ':' <<<"$EXPECTED_CERT" | tr '[:upper:]' '[:lower:]')"
+
+          # APK: подпись v2/v3, один подписант, нужный сертификат.
+          apk="${apks[0]}"
+          signer="$("$build_tools/apksigner" verify --verbose --print-certs "$apk")" || fail "apksigner: подпись APK не прошла проверку."
+          grep -Eq 'Verified using v(2|3|3\.1) scheme .*: true' <<<"$signer" || fail "APK не подписан схемой v2/v3."
+          grep -q 'Number of signers: 1' <<<"$signer" || fail "У APK должен быть ровно один подписант."
+          apk_cert="$(grep -m1 'Signer #1 certificate SHA-256 digest:' <<<"$signer" | awk '{print $NF}')"
+          [[ "$apk_cert" == "$expected_hex" ]] || fail "APK подписан сертификатом $apk_cert, ожидался $expected_hex."
+
+          # APK: пакет, версия, не отладочный.
+          badging="$("$build_tools/aapt2" dump badging "$apk")"
+          package_line="$(head -1 <<<"$badging")"
+          [[ "$package_line" == *"name='$APPLICATION_ID'"* ]] || fail "applicationId в APK не $APPLICATION_ID: $package_line"
+          [[ "$package_line" == *"versionCode='$VERSION_CODE'"* ]] || fail "versionCode в APK не $VERSION_CODE: $package_line"
+          [[ "$package_line" == *"versionName='$VERSION_NAME'"* ]] || fail "versionName в APK не $VERSION_NAME: $package_line"
+          if grep -q '^application-debuggable' <<<"$badging"; then fail "APK собран как отладочный (debuggable)."; fi
+
+          dist="$RUNNER_TEMP/dist"
+          rm -rf "$dist" && mkdir -p "$dist"
+          apk_name="$APP_NAME-$VERSION_NAME.apk"
+          cp "$apk" "$dist/$apk_name"
+
+          # AAB (для Google Play): подписан тем же ключом.
+          if (( ${#aabs[@]} == 1 )); then
+            aab="${aabs[0]}"
+            aab_verify="$(jarsigner -verify "$aab" 2>&1)" || fail "jarsigner: подпись AAB не прошла проверку."
+            grep -q 'jar verified' <<<"$aab_verify" || fail "AAB не подписан: $aab_verify"
+            aab_cert="$(keytool -printcert -jarfile "$aab" | grep -m1 -E '^\s*SHA256:' | sed -E 's/^\s*SHA256:\s*//' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+            [[ "$aab_cert" == "$expected_hex" ]] || fail "AAB подписан сертификатом $aab_cert, ожидался $expected_hex."
+            cp "$aab" "$dist/$APP_NAME-$VERSION_NAME.aab"
+          fi
+
+          apk_sha256="$(sha256sum "$dist/$apk_name" | awk '{print $1}')"
+          # Метаданные для проверки обновлений приложением с сайта (контракт DST-32, schemaVersion 1).
+          jq -n \
+            --arg applicationId "$APPLICATION_ID" \
+            --argjson versionCode "$VERSION_CODE" \
+            --arg versionName "$VERSION_NAME" \
+            --arg apkAssetName "$apk_name" \
+            --arg sha256 "$apk_sha256" \
+            '{schemaVersion: 1, applicationId: $applicationId, channel: "site", versionCode: $versionCode, versionName: $versionName, apkAssetName: $apkAssetName, sha256: $sha256}' \
+            > "$dist/$APP_NAME-site-update.json"
+
+          (cd "$dist" && sha256sum -- * > SHA256SUMS.txt)
+          cat "$dist/SHA256SUMS.txt"
+
+          {
+            echo "dir=$dist"
+            echo "apk-name=$apk_name"
+            echo "apk-sha256=$apk_sha256"
+            echo "artifact-name=$APP_NAME-$VERSION_NAME-android"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Установить cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Подписать файлы Sigstore (keyless)
+        env:
+          DIST: ${{ steps.dist.outputs.dir }}
+        run: |
+          set -euo pipefail
+          cd "$DIST"
+          for file in *; do
+            cosign sign-blob --yes --bundle "$file.sigstore.json" "$file" >/dev/null
+          done
+          # Сразу проверяем, как будет проверять пользователь.
+          for file in *.apk *.aab *.json SHA256SUMS.txt; do
+            [[ -f "$file" && "$file" != *.sigstore.json ]] || continue
+            cosign verify-blob \
+              --bundle "$file.sigstore.json" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity-regexp '(?i)^https://github\.com/auterva/\.github/\.github/workflows/android-release\.yml@' \
+              "$file"
+          done
+
+      - name: Attestation GitHub (публичный репозиторий)
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ steps.dist.outputs.dir }}/SHA256SUMS.txt
+
+      - name: Сохранить файлы выпуска
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.dist.outputs.artifact-name }}
+          path: ${{ steps.dist.outputs.dir }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Итог сборки
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version-name }}
+          VERSION_CODE: ${{ steps.version.outputs.version-code }}
+          CERT: ${{ steps.version.outputs.cert-sha256 }}
+          DIST: ${{ steps.dist.outputs.dir }}
+        run: |
+          {
+            echo "## Android $VERSION_NAME ($VERSION_CODE)"
+            echo
+            echo "Сертификат подписи SHA-256: \`$CERT\`"
+            echo
+            echo '```'
+            cat "$DIST/SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Опубликовать релиз
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      release-url: ${{ steps.release.outputs.url }}
+    env:
+      HAS_RELEASE_APP: ${{ secrets.RELEASE_APP_ID != '' && secrets.RELEASE_APP_PRIVATE_KEY != '' }}
+      RELEASE_REPOSITORY: ${{ inputs.release-repository || github.repository }}
+    steps:
+      - name: Получить код (для файла заметок)
+        if: inputs.notes-file != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Разобрать репозиторий релизов
+        id: target
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_REPOSITORY" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::release-repository «$RELEASE_REPOSITORY» не в формате owner/name."; exit 1; }
+          echo "owner=${RELEASE_REPOSITORY%%/*}" >> "$GITHUB_OUTPUT"
+          echo "name=${RELEASE_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Токен GitHub App для репозитория релизов
+        id: app-token
+        if: env.HAS_RELEASE_APP == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+
+      - name: Скачать файлы выпуска
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: dist
+
+      - name: Проверить, что версия новая
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_TOKEN || github.token }}
+          APP_NAME: ${{ inputs.app-name }}
+          VERSION_NAME: ${{ needs.build.outputs.version-name }}
+          VERSION_CODE: ${{ needs.build.outputs.version-code }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          (cd dist && sha256sum -c --strict SHA256SUMS.txt >/dev/null) || fail "Суммы файлов не сошлись после передачи между задачами."
+          if gh release view "v$VERSION_NAME" --repo "$RELEASE_REPOSITORY" >/dev/null 2>&1; then
+            fail "Релиз v$VERSION_NAME уже есть в $RELEASE_REPOSITORY; перезапись запрещена — выпустите новую версию."
+          fi
+          latest="$(gh api "repos/$RELEASE_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          if [[ -n "$latest" ]]; then
+            mkdir -p "$RUNNER_TEMP/latest"
+            if gh release download "$latest" --repo "$RELEASE_REPOSITORY" --pattern "$APP_NAME-site-update.json" --dir "$RUNNER_TEMP/latest" 2>/dev/null; then
+              previous="$(jq -r .versionCode "$RUNNER_TEMP/latest/$APP_NAME-site-update.json")"
+              (( VERSION_CODE > previous )) || fail "versionCode $VERSION_CODE не больше, чем у последнего релиза $latest ($previous)."
+              echo "Последний релиз $latest, versionCode $previous → $VERSION_CODE"
+            else
+              echo "::warning::У последнего релиза $latest нет $APP_NAME-site-update.json — рост versionCode не проверен."
+            fi
+          else
+            echo "Релизов ещё нет — это первый."
+          fi
+
+      - name: Собрать заметки к выпуску
+        env:
+          NOTES_FILE: ${{ inputs.notes-file }}
+          APP_TITLE: ${{ inputs.app-title || inputs.app-name }}
+          APK_NAME: ${{ needs.build.outputs.apk-name }}
+          APK_SHA256: ${{ needs.build.outputs.apk-sha256 }}
+          CERT: ${{ needs.build.outputs.cert-sha256 }}
+          VERSION_NAME: ${{ needs.build.outputs.version-name }}
+          VERSION_CODE: ${{ needs.build.outputs.version-code }}
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/notes.md"
+          if [[ -n "$NOTES_FILE" ]]; then
+            [[ -f "$NOTES_FILE" ]] || { echo "::error::Файл заметок $NOTES_FILE не найден."; exit 1; }
+            cat "$NOTES_FILE" > "$notes"
+          else
+            printf '%s %s (%s).\n' "$APP_TITLE" "$VERSION_NAME" "$VERSION_CODE" > "$notes"
+          fi
+          cat >> "$notes" <<EOF
+
+          ---
+
+          **Проверка файла / Verify the download**
+
+          - APK: \`$APK_NAME\`, SHA-256 \`$APK_SHA256\`
+          - Сертификат подписи / Signing certificate SHA-256: \`$CERT\`
+          - Подпись Sigstore / Sigstore bundle: \`$APK_NAME.sigstore.json\`
+
+          \`\`\`sh
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          apksigner verify --print-certs $APK_NAME
+          cosign verify-blob --bundle $APK_NAME.sigstore.json \\
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \\
+            --certificate-identity-regexp '(?i)^https://github\.com/auterva/\.github/\.github/workflows/android-release\.yml@' \\
+            $APK_NAME
+          \`\`\`
+          EOF
+          echo "NOTES=$notes" >> "$GITHUB_ENV"
+
+      - name: Создать релиз
+        id: release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_TOKEN || github.token }}
+          APP_TITLE: ${{ inputs.app-title || inputs.app-name }}
+          VERSION_NAME: ${{ needs.build.outputs.version-name }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          args=(--repo "$RELEASE_REPOSITORY" --title "$APP_TITLE $VERSION_NAME" --notes-file "$NOTES")
+          if [[ "$RELEASE_REPOSITORY" == "$GITHUB_REPOSITORY" ]]; then
+            args+=(--target "$GITHUB_SHA")
+          fi
+          if [[ "$DRAFT" == true ]]; then
+            args+=(--draft)
+          elif [[ "$VERSION_NAME" == *-* ]]; then
+            args+=(--prerelease)
+          else
+            args+=(--latest)
+          fi
+          url="$(gh release create "v$VERSION_NAME" dist/* "${args[@]}")"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Релиз: $url" | tee -a "$GITHUB_STEP_SUMMARY"

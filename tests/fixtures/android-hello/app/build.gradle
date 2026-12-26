@@ -1,0 +1,40 @@
+// Тестовое приложение для самопроверки общего workflow android-release.yml.
+// Версия и подпись приходят из переменных окружения, которые задаёт workflow
+// (тот же договор, что у настоящих приложений, см. docs/android-release.md).
+plugins {
+    id 'com.android.application'
+}
+
+def envOr = { String name, String fallback -> System.getenv(name) ?: fallback }
+def keystoreFile = envOr('ANDROID_KEYSTORE_FILE', '')
+
+android {
+    namespace 'com.auterva.hello'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.auterva.hello'
+        minSdk 24
+        targetSdk 35
+        versionCode envOr('ANDROID_VERSION_CODE', '1').toInteger()
+        versionName envOr('ANDROID_VERSION_NAME', '0.0.0')
+    }
+
+    signingConfigs {
+        release {
+            if (keystoreFile) {
+                storeFile file(keystoreFile)
+                storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('ANDROID_KEY_ALIAS')
+                keyPassword System.getenv('ANDROID_KEY_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+}
