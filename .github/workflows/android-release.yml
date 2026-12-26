@@ -275,6 +275,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          trap 'echo "::error::Команда упала (строка $LINENO): $BASH_COMMAND"' ERR
           fail() { echo "::error::$1"; exit 1; }
           out="$RUNNER_TEMP/android-out"
           apks=("$out"/*.apk)
