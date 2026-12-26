@@ -292,8 +292,8 @@ jobs:
           signer="$("$build_tools/apksigner" verify --verbose --print-certs "$apk")" || fail "apksigner: подпись APK не прошла проверку."
           grep -Eq 'Verified using v(2|3|3\.1) scheme .*: true' <<<"$signer" || fail "APK не подписан схемой v2/v3."
           grep -q 'Number of signers: 1' <<<"$signer" || fail "У APK должен быть ровно один подписант."
-          # Формат строки зависит от версии apksigner: «Signer #1 certificate …» или «Signer (minSdkVersion=…) certificate …».
-          mapfile -t apk_certs < <(grep -E '^Signer .*certificate SHA-256 digest:' <<<"$signer" | awk '{print $NF}' | sort -u)
+          # Формат строки зависит от версии apksigner: «Signer #1 certificate …», «V2 Signer: certificate …» или «Signer (minSdkVersion=…) certificate …».
+          mapfile -t apk_certs < <(grep -E 'Signer.*certificate SHA-256 digest:' <<<"$signer" | awk '{print $NF}' | sort -u)
           (( ${#apk_certs[@]} == 1 )) || { echo "$signer"; fail "Ожидался один сертификат подписи APK, найдено ${#apk_certs[@]}."; }
           [[ "${apk_certs[0]}" == "$expected_hex" ]] || fail "APK подписан сертификатом ${apk_certs[0]}, ожидался $expected_hex."
 
