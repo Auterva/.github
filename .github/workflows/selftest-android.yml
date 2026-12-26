@@ -120,7 +120,9 @@ jobs:
               "$file"
           done
 
-          gh attestation verify "$APK" --repo "$GITHUB_REPOSITORY"
+          gh attestation verify "$APK" --repo "$GITHUB_REPOSITORY" --format json > attestation.json
+          jq -e 'length > 0' attestation.json >/dev/null
+          echo "Attestation GitHub: $(jq length attestation.json) шт., проверено"
 
       - name: Проверить черновик релиза и удалить его
         if: github.event_name != 'pull_request'
@@ -134,5 +136,5 @@ jobs:
               || { echo "::error::В релизе нет $name"; exit 1; }
           done
           jq -e --arg c "$CERT" '.body | contains($c)' release.json >/dev/null
-          gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
 
