@@ -149,3 +149,8 @@ scripts/new-android-keystore.sh dostato Auterva/dostato
 ## Версии workflow
 
 Приложения подключают `@v1`. Несовместимые изменения — новый тег `v2`; `v1` двигается только на совместимые правки.
+
+Теги `v*` защищены ruleset «release tags» (запрет удаления и перезаписи, исключений нет). Чтобы передвинуть `v1`
+на совместимую правку: прогнать самопроверку на новом коммите, выключить ruleset
+(`gh api -X PUT repos/Auterva/.github/rulesets/<id> -f enforcement=disabled`), `git push --force origin <commit>:refs/tags/v1`,
+сразу включить обратно (`enforcement=active`) и записать в задаче, с какого коммита на какой передвинут тег.

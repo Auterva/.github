@@ -14,9 +14,13 @@
 
 ## Настройки
 
-- Ветка по умолчанию `main`; ruleset «main»: запрет удаления и force push, слияние через PR
-  с зелёными проверками. На Free rulesets для приватных репозиториев недоступны — включить, когда репозиторий
-  публичный или тариф Team.
+- Ветка по умолчанию `main`; ruleset «main» (цель `~DEFAULT_BRANCH`): запрет удаления и force push.
+  Слияние только через PR с зелёными проверками — для репозиториев кода, где есть CI и больше одного автора;
+  в `*-releases` и `.github` агенты коммитят прямо в `main`, PR там не требуем. На Free rulesets для приватных
+  репозиториев недоступны — включить, когда репозиторий публичный или тариф Team.
+  Проверка: `gh api repos/Auterva/<r>/rules/branches/main --jq '.[].type'` → `deletion`, `non_fast_forward`.
+- Если в репозитории есть теги, на которые ссылаются другие (`@v1`), — ruleset «release tags» на `refs/tags/v*`:
+  запрет удаления, перезаписи и force push, без исключений (как в `Auterva/.github`).
 - Безопасность включается конфигурацией организации (Settings → Advanced Security → Configurations):
   Dependabot alerts и security updates — во всех; secret scanning, push protection и приватные сообщения
   об уязвимостях — в публичных (в приватных на Free недоступны).
