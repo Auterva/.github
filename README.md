@@ -10,6 +10,7 @@
 | Сборка и выпуск Android: переиспользуемый workflow | [`.github/workflows/android-release.yml`](.github/workflows/android-release.yml), описание — [`docs/android-release.md`](docs/android-release.md) |
 | Шаблон workflow для приложений | [`workflow-templates/android-release.yml`](workflow-templates/android-release.yml) |
 | Новый репозиторий: что положить и включить | [`docs/new-repository.md`](docs/new-repository.md) |
+| Создать ключ подписи Android (KeePass + секреты Actions) | [`scripts/new-android-keystore.sh`](scripts/new-android-keystore.sh) |
 | Самопроверка workflow на тестовом приложении | [`.github/workflows/selftest-android.yml`](.github/workflows/selftest-android.yml), [`tests/fixtures/android-hello`](tests/fixtures/android-hello) |
 
 Подключение Android-приложения:

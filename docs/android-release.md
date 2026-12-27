@@ -118,11 +118,23 @@ cosign verify-blob --bundle dostato-1.0.0.apk.sigstore.json \
   В CI — только секреты Actions; в git — никогда.
 - Отпечаток SHA-256 публикуется в README `<app>-releases` и на сайте продукта.
 
+Создать ключ одной командой (спросит пароль базы KeePass; JDK не обязателен — без него keytool запускается в docker):
+
 ```sh
-keytool -genkeypair -storetype PKCS12 -keystore dostato.keystore -alias dostato \
-  -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=Auterva, O=Auterva"
-keytool -list -v -keystore dostato.keystore -alias dostato | grep SHA256
+scripts/new-android-keystore.sh dostato Auterva/dostato
 ```
+
+Скрипт создаёт PKCS12 RSA 4096 на 10000 дней со случайным паролем, кладёт пароль и keystore (вложением)
+в запись KeePass `android/<app>/signing-key`, сверяет вложение с файлом, записывает секреты
+`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` в репозиторий и печатает отпечаток.
+Файл с диска удаляется. Второй ключ для того же приложения не создаётся.
+
+### Google Play
+
+Чтобы APK с сайта и сборка из Play обновляли друг друга без переустановки, Play должен подписывать приложение
+**этим же ключом**: при включении Play App Signing выбрать «Use a key from Java keystore» и загрузить ключ
+через PEPK. Для загрузки AAB в Play — отдельный upload key (его можно сбросить через поддержку, ключ приложения — нет);
+поддержку отдельного upload key в workflow добавить вместе с первой выкладкой в Play.
 
 ## Самопроверка
 
