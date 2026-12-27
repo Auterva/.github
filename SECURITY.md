@@ -15,7 +15,7 @@ Include the app and version, steps to reproduce and the impact you expect. · У
 
 ## What to expect · Что будет дальше
 
-- We acknowledge your report within **5 business days**. · Ответим, что получили сообщение, в течение **5 рабочих дней**.
+- We aim to acknowledge your report within 5 business days. · Стараемся ответить, что получили сообщение, в течение 5 рабочих дней.
 - We keep you informed while we investigate and fix, and credit you in the release notes if you wish.
   Держим в курсе проверки и исправления; по желанию упомянем вас в заметках к выпуску.
 - Please give us reasonable time to release a fix before disclosing details publicly.

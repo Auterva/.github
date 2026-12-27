@@ -65,7 +65,8 @@ Workflow запускает `bash <build-script>` из `working-directory` с п
 Результат: **ровно один** подписанный `.apk` (раздача с сайта, канал `site`) и не больше одного `.aab` (Google Play)
 в `ANDROID_OUTPUT_DIR`. Пример — [`tests/fixtures/android-hello`](../tests/fixtures/android-hello).
 
-Локально тот же скрипт запускается с теми же переменными (keystore — из KeePass).
+Локально тот же скрипт запускается с теми же переменными (keystore — из базы секретов агентов:
+`ahq-secret export "Android/<app>-signing-key" <app>.keystore <файл>`).
 
 ## Что проверяется до публикации
 
@@ -114,18 +115,20 @@ cosign verify-blob --bundle dostato-1.0.0.apk.sigstore.json \
 ## Ключи подписи
 
 - Свой keystore на каждое приложение: PKCS12, RSA 4096 (или EC P-256), срок ≥ 25 лет (`-validity 10000`).
-- Хранение: KeePass `~/OneDrive/keebase.kdbx` (keystore вложением, пароли) + резервная копия вне машины.
+- Хранение: база KeePass агентов `~/OneDrive/auterva-agents.kdbx`, команда `ahq-secret`, запись `Android/<app>-signing-key`
+  (keystore вложением, пароль в записи); база синхронизируется в OneDrive — копия вне машины.
   В CI — только секреты Actions; в git — никогда.
 - Отпечаток SHA-256 публикуется в README `<app>-releases` и на сайте продукта.
 
-Создать ключ одной командой (спросит пароль базы KeePass; JDK не обязателен — без него keytool запускается в docker):
+Создать ключ одной командой (база открывается файлом-ключом, пароль не спрашивается; JDK не обязателен — без него
+keytool запускается в docker):
 
 ```sh
 scripts/new-android-keystore.sh dostato Auterva/dostato
 ```
 
 Скрипт создаёт PKCS12 RSA 4096 на 10000 дней со случайным паролем, кладёт пароль и keystore (вложением)
-в запись KeePass `android/<app>/signing-key`, сверяет вложение с файлом, записывает секреты
+в запись `Android/<app>-signing-key` через `ahq-secret` (отпечаток — в заметке записи), сверяет вложение с файлом, записывает секреты
 `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` в репозиторий и печатает отпечаток.
 Файл с диска удаляется. Второй ключ для того же приложения не создаётся.
 
