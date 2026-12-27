@@ -4,7 +4,8 @@
 #
 #   scripts/new-android-keystore.sh <app> [owner/repo]
 #
-#   <app>        короткое имя приложения (dostato) — alias ключа и запись Android/<app>-signing-key
+#   <app>        короткое имя приложения (dostato) — запись Android/<app>-signing-key, alias ключа <app>-release-key
+#                (alias не равен имени приложения: GitHub маскирует секрет ANDROID_KEY_ALIAS во всех выводах, FVP-5)
 #   owner/repo   если указан — записать секреты ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS
 #                в этот репозиторий (нужен gh с правом на репозиторий)
 #
@@ -17,6 +18,7 @@ set -euo pipefail
 app="${1:-}"
 repo="${2:-}"
 entry="Android/$app-signing-key"
+alias="$app-release-key"
 
 [[ "$app" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "Использование: $0 <app> [owner/repo]" >&2; exit 2; }
 [[ -z "$repo" || "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || { echo "owner/repo «$repo» не в формате owner/name" >&2; exit 2; }
@@ -46,10 +48,10 @@ password="$(openssl rand -base64 30 | tr -d '/+=' | cut -c1-36)"
 (( ${#password} >= 30 )) || { echo "Не удалось сгенерировать пароль" >&2; exit 1; }
 
 echo "Создаю ключ (RSA 4096, 10000 дней)…"
-keytool_run -genkeypair -noprompt -storetype PKCS12 -keystore "$keystore" -alias "$app" \
+keytool_run -genkeypair -noprompt -storetype PKCS12 -keystore "$keystore" -alias "$alias" \
   -keyalg RSA -keysize 4096 -sigalg SHA256withRSA -validity 10000 \
   -dname "CN=Auterva, O=Auterva" -storepass "$password" -keypass "$password" >/dev/null 2>&1
-listing="$(keytool_run -list -v -keystore "$keystore" -storepass "$password" -alias "$app")"
+listing="$(keytool_run -list -v -keystore "$keystore" -storepass "$password" -alias "$alias")"
 fingerprint="$(grep -m1 -E '^\s*SHA256:' <<<"$listing" | sed -E 's/^\s*SHA256:\s*//')"
 [[ "$fingerprint" =~ ^([0-9A-F]{2}:){31}[0-9A-F]{2}$ ]] || { echo "Не удалось прочитать отпечаток" >&2; exit 1; }
 
@@ -59,7 +61,7 @@ printf '%s\n' "$password" | ahq-secret add "$entry" "$app" >/dev/null
 # Заметка с отпечатком: у ahq-secret нет команды для notes — keepassxc-cli с той же базой и файлом-ключом.
 keepassxc-cli edit -q --no-password -k "${AHQ_SECRET_KEY:-$HOME/.config/auterva-keepass/auterva-agents.keyx}" \
   "${AHQ_SECRET_DB:-$HOME/OneDrive/auterva-agents.kdbx}" "$entry" \
-  --notes "Ключ подписи Android $app: PKCS12, RSA 4096, alias $app, 10000 дней. SHA-256: $fingerprint. Создан $(date -u +%F) скриптом Auterva/.github/scripts/new-android-keystore.sh. Вложение $app.keystore; пароль keystore = пароль ключа = пароль записи." >/dev/null
+  --notes "Ключ подписи Android $app: PKCS12, RSA 4096, alias $alias, 10000 дней. SHA-256: $fingerprint. Создан $(date -u +%F) скриптом Auterva/.github/scripts/new-android-keystore.sh. Вложение $app.keystore; пароль keystore = пароль ключа = пароль записи." >/dev/null
 
 echo "База секретов: вкладываю keystore в запись"
 ahq-secret attach "$entry" "$app.keystore" "$keystore" >/dev/null
@@ -70,7 +72,7 @@ ahq-secret export "$entry" "$app.keystore" "$workdir/check.keystore" >/dev/null
 if [[ -n "$repo" ]]; then
   base64 -w0 "$keystore" | gh secret set ANDROID_KEYSTORE_BASE64 --repo "$repo"
   printf '%s' "$password" | gh secret set ANDROID_KEYSTORE_PASSWORD --repo "$repo"
-  printf '%s' "$app" | gh secret set ANDROID_KEY_ALIAS --repo "$repo"
+  printf '%s' "$alias" | gh secret set ANDROID_KEY_ALIAS --repo "$repo"
   echo "Секреты Actions записаны в $repo"
 fi
 

@@ -127,7 +127,8 @@ keytool запускается в docker):
 scripts/new-android-keystore.sh dostato Auterva/dostato
 ```
 
-Скрипт создаёт PKCS12 RSA 4096 на 10000 дней со случайным паролем, кладёт пароль и keystore (вложением)
+Скрипт создаёт PKCS12 RSA 4096 на 10000 дней со случайным паролем и alias `<app>-release-key` (alias не должен
+совпадать с именем приложения: GitHub маскирует секрет `ANDROID_KEY_ALIAS` во всех выводах), кладёт пароль и keystore (вложением)
 в запись `Android/<app>-signing-key` через `ahq-secret` (отпечаток — в заметке записи), сверяет вложение с файлом, записывает секреты
 `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` в репозиторий и печатает отпечаток.
 Файл с диска удаляется. Второй ключ для того же приложения не создаётся.
