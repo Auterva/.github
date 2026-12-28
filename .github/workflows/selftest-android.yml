@@ -55,9 +55,9 @@ jobs:
           set -euo pipefail
           password="$(openssl rand -hex 16)"
           keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$RUNNER_TEMP/selftest.p12" \
-            -alias selftest -keyalg EC -groupname secp256r1 -sigalg SHA256withECDSA -validity 9200 \
+            -alias hello-release-key -keyalg EC -groupname secp256r1 -sigalg SHA256withECDSA -validity 9200 \
             -dname "CN=Auterva selftest, O=Auterva" -storepass "$password" -keypass "$password"
-          cert="$(keytool -list -v -keystore "$RUNNER_TEMP/selftest.p12" -storepass "$password" -alias selftest \
+          cert="$(keytool -list -v -keystore "$RUNNER_TEMP/selftest.p12" -storepass "$password" -alias hello-release-key \
             | grep -m1 -E '^\s*SHA256:' | sed -E 's/^\s*SHA256:\s*//')"
           {
             echo "keystore=$(base64 -w0 "$RUNNER_TEMP/selftest.p12")"
