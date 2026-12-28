@@ -16,6 +16,8 @@
 # Что делает: проверяет версию и ключ, вызывает сборочный скрипт приложения (тот же, что локально),
 # проверяет подпись, пакет и версию готового APK/AAB, считает SHA-256, пишет <app>-site-update.json,
 # подписывает файлы Sigstore (и attestation GitHub в публичных репозиториях), публикует GitHub Release.
+# По параметрам добавляет копию APK под постоянным именем <app>-latest.apk (latest-asset) и архив исходников
+# версии вместе с подмодулями (source-archive, для GPL-форков).
 # Договор со сборочным скриптом и проверка пользователем — docs/android-release.md.
 
 name: Android release (reusable)
@@ -79,6 +81,14 @@ on:
         description: Файл заметок к выпуску (ru/en) относительно корня репозитория; пусто — короткие заметки по умолчанию
         type: string
         default: ''
+      latest-asset:
+        description: Положить копию APK под постоянным именем <app>-latest.apk (ссылка releases/latest/download/<app>-latest.apk)
+        type: boolean
+        default: false
+      source-archive:
+        description: Приложить архив исходников версии <repo>-X.Y.Z-source.tar.gz (git archive коммита вместе с подмодулями; для GPL-форков)
+        type: boolean
+        default: false
     secrets:
       ANDROID_KEYSTORE_BASE64:
         description: Keystore приложения в base64
@@ -120,6 +130,9 @@ on:
       artifact-name:
         description: Имя артефакта прогона с файлами выпуска
         value: ${{ jobs.build.outputs.artifact-name }}
+      source-archive-name:
+        description: Имя архива исходников; пусто, если source-archive выключен
+        value: ${{ jobs.build.outputs.source-archive-name }}
       release-url:
         description: Ссылка на опубликованный релиз
         value: ${{ jobs.publish.outputs.release-url }}
@@ -142,11 +155,14 @@ jobs:
       apk-sha256: ${{ steps.dist.outputs.apk-sha256 }}
       cert-sha256: ${{ steps.version.outputs.cert-sha256 }}
       artifact-name: ${{ steps.dist.outputs.artifact-name }}
+      source-archive-name: ${{ steps.source.outputs.name }}
     steps:
       - name: Получить код
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Архиву исходников нужны подмодули ровно тех коммитов, что записаны в коммите выпуска.
+          submodules: ${{ inputs.source-archive && 'recursive' || 'false' }}
 
       - name: Проверить параметры и версию
         id: version
@@ -202,6 +218,53 @@ jobs:
             echo "cert-sha256=$cert_colon"
           } >> "$GITHUB_OUTPUT"
           echo "Версия $version_name ($version_code), ожидаемый сертификат $cert_colon"
+
+      # До сборки: сборочный скрипт может менять рабочую копию и подмодули, а архив — ровно коммит выпуска.
+      - name: Архив исходников (source-archive)
+        id: source
+        if: inputs.source-archive
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version-name }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          repo="${GITHUB_REPOSITORY#*/}"
+          repo="${repo#.}"
+          repo="${repo,,}"
+          [[ "$repo" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || fail "Имя репозитория «$GITHUB_REPOSITORY» не годится для имени архива."
+          export SOURCE_PREFIX="$repo-$VERSION_NAME"
+          name="$SOURCE_PREFIX-source.tar.gz"
+
+          # Каждый подмодуль (и вложенные) должен быть получен и стоять на коммите, записанном в родителе.
+          status="$(git submodule status --recursive)"
+          if bad="$(grep -E '^[-+U]' <<<"$status")"; then
+            echo "$bad"
+            fail "Подмодули не получены или не на записанном коммите — архив не совпал бы с выпуском."
+          fi
+
+          work="$RUNNER_TEMP/source-archive"
+          rm -rf "$work" && mkdir -p "$work/parts"
+          export SOURCE_PARTS="$work/parts"
+          git archive --format=tar --prefix="$SOURCE_PREFIX/" -o "$work/source.tar" HEAD
+          # $displaypath — путь подмодуля от корня репозитория, в том числе для вложенных.
+          # shellcheck disable=SC2016
+          git submodule foreach --quiet --recursive \
+            'git archive --format=tar --prefix="$SOURCE_PREFIX/$displaypath/" -o "$SOURCE_PARTS/$(printf %s "$displaypath" | tr / _).tar" HEAD'
+          for part in "$work"/parts/*.tar; do
+            [[ -f "$part" ]] || continue
+            tar --concatenate -f "$work/source.tar" "$part"
+          done
+          # -n: без имени и времени в заголовке gzip, архив одного коммита побайтно повторяется.
+          gzip -n -9 -c "$work/source.tar" > "$work/$name"
+          rm -rf "$work/source.tar" "$work/parts"
+
+          files="$(tar -tzf "$work/$name" | grep -cv '/$')"
+          modules="$(grep -c . <<<"$status" || true)"
+          echo "Архив $name: $files файлов, подмодулей $modules, $(du -h "$work/$name" | cut -f1)"
+          {
+            echo "file=$work/$name"
+            echo "name=$name"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Установить JDK ${{ inputs.java-version }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -286,6 +349,8 @@ jobs:
           VERSION_NAME: ${{ steps.version.outputs.version-name }}
           VERSION_CODE: ${{ steps.version.outputs.version-code }}
           EXPECTED_CERT: ${{ steps.version.outputs.cert-sha256 }}
+          LATEST_ASSET: ${{ inputs.latest-asset }}
+          SOURCE_ARCHIVE: ${{ steps.source.outputs.file }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -345,6 +410,15 @@ jobs:
             '{schemaVersion: 1, applicationId: $applicationId, channel: "site", versionCode: $versionCode, versionName: $versionName, apkAssetName: $apkAssetName, sha256: $sha256}' \
             > "$dist/$APP_NAME-site-update.json"
 
+          # Постоянное имя для ссылки releases/latest/download/<app>-latest.apk — побайтно тот же APK.
+          if [[ "$LATEST_ASSET" == true ]]; then
+            cp "$dist/$apk_name" "$dist/$APP_NAME-latest.apk"
+          fi
+          if [[ -n "$SOURCE_ARCHIVE" ]]; then
+            [[ -f "$SOURCE_ARCHIVE" ]] || fail "Архив исходников $SOURCE_ARCHIVE пропал."
+            cp "$SOURCE_ARCHIVE" "$dist/"
+          fi
+
           (cd "$dist" && sha256sum -- * > SHA256SUMS.txt)
           cat "$dist/SHA256SUMS.txt"
 
@@ -368,7 +442,7 @@ jobs:
             cosign sign-blob --yes --bundle "$file.sigstore.json" "$file" >/dev/null
           done
           # Сразу проверяем, как будет проверять пользователь.
-          for file in *.apk *.aab *.json SHA256SUMS.txt; do
+          for file in *.apk *.aab *.json *.tar.gz SHA256SUMS.txt; do
             [[ -f "$file" && "$file" != *.sigstore.json ]] || continue
             cosign verify-blob \
               --bundle "$file.sigstore.json" \
@@ -488,6 +562,9 @@ jobs:
           CERT: ${{ needs.build.outputs.cert-sha256 }}
           VERSION_NAME: ${{ needs.build.outputs.version-name }}
           VERSION_CODE: ${{ needs.build.outputs.version-code }}
+          APP_NAME: ${{ inputs.app-name }}
+          LATEST_ASSET: ${{ inputs.latest-asset }}
+          SOURCE_NAME: ${{ needs.build.outputs.source-archive-name }}
         run: |
           set -euo pipefail
           notes="$RUNNER_TEMP/notes.md"
@@ -497,6 +574,13 @@ jobs:
           else
             printf '%s %s (%s).\n' "$APP_TITLE" "$VERSION_NAME" "$VERSION_CODE" > "$notes"
           fi
+          extra=''
+          if [[ "$LATEST_ASSET" == true ]]; then
+            extra+=$'\n'"- Последняя версия / Latest version: https://github.com/$RELEASE_REPOSITORY/releases/latest/download/$APP_NAME-latest.apk"
+          fi
+          if [[ -n "$SOURCE_NAME" ]]; then
+            extra+=$'\n'"- Исходники этой версии / Source code of this version: \`$SOURCE_NAME\`"
+          fi
           cat >> "$notes" <<EOF
 
           ---
@@ -505,7 +589,7 @@ jobs:
 
           - APK: \`$APK_NAME\`, SHA-256 \`$APK_SHA256\`
           - Сертификат подписи / Signing certificate SHA-256: \`$CERT\`
-          - Подпись Sigstore / Sigstore bundle: \`$APK_NAME.sigstore.json\`
+          - Подпись Sigstore / Sigstore bundle: \`$APK_NAME.sigstore.json\`$extra
 
           \`\`\`sh
           sha256sum -c SHA256SUMS.txt --ignore-missing

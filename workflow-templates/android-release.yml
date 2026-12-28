@@ -27,4 +27,6 @@ jobs:
       cert-sha256: CHANGE-ME                  # SHA-256 сертификата подписи из README
       release-repository: Auterva/CHANGE-ME-releases
       publish: ${{ github.ref_type == 'tag' }}
+      # latest-asset: true                  # <app>-latest.apk — ссылка releases/latest/download/<app>-latest.apk
+      # source-archive: true                # архив исходников версии с подмодулями (GPL-форки)
     secrets: inherit
