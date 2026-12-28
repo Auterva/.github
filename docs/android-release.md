@@ -26,6 +26,7 @@
    | `ANDROID_KEYSTORE_PASSWORD` | пароль keystore |
    | `ANDROID_KEY_ALIAS` | alias ключа — `<app>-release-key`, **не имя приложения** (см. ниже) |
    | `ANDROID_KEY_PASSWORD` | пароль ключа, если отличается от пароля keystore |
+   | `ANDROID_UPLOAD_KEYSTORE_BASE64`, `ANDROID_UPLOAD_KEYSTORE_PASSWORD`, `ANDROID_UPLOAD_KEY_ALIAS`, `ANDROID_UPLOAD_KEY_PASSWORD` | ключ загрузки Google Play — только вместе со входом `upload-cert-sha256` (см. [Google Play](#google-play)); alias — `<app>-upload-key` |
    | `RELEASE_APP_ID`, `RELEASE_APP_PRIVATE_KEY` | GitHub App организации с правом `contents: write` в `<app>-releases` |
    | `RELEASE_TOKEN` | вместо GitHub App — fine-grained токен с тем же правом |
 
@@ -49,7 +50,8 @@
 | `application-id` | — | обязан совпасть с пакетом APK |
 | `version-name` | из тега | `X.Y.Z[-pre]`; при запуске из тега обязан совпасть с ним |
 | `version-code` | `MAJOR*10000 + MINOR*100 + PATCH` | обязан расти: публикация сверяет с последним релизом |
-| `cert-sha256` | — | ожидаемый отпечаток; keystore, APK и AAB сверяются с ним |
+| `cert-sha256` | — | ожидаемый отпечаток ключа приложения; keystore, APK и (без ключа загрузки) AAB сверяются с ним |
+| `upload-cert-sha256` | пусто | отпечаток ключа загрузки Google Play: задан — AAB переподписывается ключом из секретов `ANDROID_UPLOAD_*` и сверяется с ним; пусто — AAB подписан ключом приложения, как раньше |
 | `build-script` | `scripts/build-android.sh` | путь относительно `working-directory` |
 | `working-directory` | `.` | |
 | `java-version` | `17` | Temurin |
@@ -58,7 +60,8 @@
 | `publish` / `draft` | `false` / `false` | версия с `-pre` публикуется как pre-release |
 | `notes-file` | пусто | заметки ru/en; к ним добавляется блок проверки |
 
-Выходы: `version-name`, `version-code`, `apk-name`, `apk-sha256`, `cert-sha256`, `artifact-name`, `release-url`.
+Выходы: `version-name`, `version-code`, `apk-name`, `apk-sha256`, `cert-sha256`, `upload-cert-sha256` (пусто без ключа загрузки),
+`artifact-name`, `release-url`.
 
 ## Договор со сборочным скриптом
 
@@ -73,6 +76,8 @@ Workflow запускает `bash <build-script>` из `working-directory` с п
 
 Результат: **ровно один** подписанный `.apk` (раздача с сайта, канал `site`) и не больше одного `.aab` (Google Play)
 в `ANDROID_OUTPUT_DIR`. Пример — [`tests/fixtures/android-hello`](../tests/fixtures/android-hello).
+AAB скрипт подписывает тем же ключом приложения, что и APK; ключ загрузки Google Play скрипту не передаётся —
+если он задан, AAB после сборки переподписывает сам workflow, поэтому скрипт менять не нужно.
 
 Локально тот же скрипт запускается с теми же переменными (keystore — из базы секретов агентов:
 `ahq-secret export "Android/<app>-signing-key" <app>.keystore <файл>`).
@@ -80,10 +85,12 @@ Workflow запускает `bash <build-script>` из `working-directory` с п
 ## Что проверяется до публикации
 
 - версия в формате SemVer, тег совпадает с версией, `versionCode` в пределах и больше, чем у последнего релиза;
-- alias ключа не пуст и не входит в имя APK, имя артефакта, версию, отпечаток и ссылку на релиз (иначе GitHub замаскирует выходы);
+- alias ключа (и ключа загрузки) не пуст и не входит в имя APK, имя артефакта, версию, отпечатки и ссылку на релиз (иначе GitHub замаскирует выходы);
 - keystore открывается, alias — приватный ключ, не отладочный, отпечаток совпадает с `cert-sha256`;
+- с `upload-cert-sha256`: отпечаток отличается от `cert-sha256`, секреты ключа загрузки есть, его keystore проходит те же проверки
+  и совпадает с `upload-cert-sha256`; секреты ключа загрузки без входа не мешают — предупреждение, AAB подписан ключом приложения;
 - APK подписан схемой v2/v3, один подписант, тот же сертификат; пакет, `versionCode`, `versionName` совпадают; не debuggable;
-- AAB подписан тем же сертификатом;
+- AAB подписан ровно одним сертификатом: ключа загрузки, если задан `upload-cert-sha256`, иначе ключа приложения;
 - релиз с этим тегом ещё не существует (перезапись запрещена).
 
 ## Что попадает в релиз
@@ -147,15 +154,35 @@ scripts/new-android-keystore.sh dostato Auterva/dostato
 
 Чтобы APK с сайта и сборка из Play обновляли друг друга без переустановки, Play должен подписывать приложение
 **этим же ключом**: при включении Play App Signing выбрать «Use a key from Java keystore» и загрузить ключ
-через PEPK. Для загрузки AAB в Play — отдельный upload key (его можно сбросить через поддержку, ключ приложения — нет);
-поддержку отдельного upload key в workflow добавить вместе с первой выкладкой в Play.
+через PEPK. Для загрузки AAB в Play — отдельный **ключ загрузки** (upload key): его можно сбросить через поддержку
+Play, ключ приложения — нет; утечка ключа загрузки не даёт подписать обновление для телефонов.
+
+1. Завести ключ загрузки — тот же скрипт с `--upload`:
+
+   ```sh
+   scripts/new-android-keystore.sh --upload dostato Auterva/dostato
+   ```
+
+   Ключ — RSA 4096 на 10000 дней, alias `<app>-upload-key`, в базе секретов агентов запись `Android/<app>-upload-key`
+   (вложение `<app>-upload.keystore`, пароль в записи, отпечаток в заметке); секреты `ANDROID_UPLOAD_KEYSTORE_BASE64`,
+   `ANDROID_UPLOAD_KEYSTORE_PASSWORD`, `ANDROID_UPLOAD_KEY_ALIAS` — в репозиторий приложения. Скрипт печатает отпечаток.
+2. В Play Console при включении Play App Signing загрузить ключ приложения через PEPK и сертификат ключа загрузки
+   (`keytool -export -rfc -keystore <app>-upload.keystore -alias <app>-upload-key -file upload_certificate.pem`).
+3. Передать отпечаток во вход `upload-cert-sha256` workflow-вызова приложения. Дальше AAB в релизе и в артефакте
+   прогона подписан ключом загрузки — его и загружать в Play; APK для сайта по-прежнему подписан ключом приложения.
+
+Без `upload-cert-sha256` AAB подписан ключом приложения (так можно загружать, пока Play App Signing не включён
+с отдельным ключом загрузки).
 
 ## Самопроверка
 
 [`selftest-android.yml`](../.github/workflows/selftest-android.yml) на каждое изменение workflow собирает тестовое приложение
 с одноразовым ключом (alias `hello-release-key` секретом, как у приложений), сверяет выходы workflow — версию, имя APK
 и имя артефакта, — публикует черновик релиза, проверяет суммы, подпись APK, метаданные, Sigstore и attestation,
-затем удаляет черновик. Отдельная задача прогоняет `tests/alias-guard-test.sh` — проверку alias на наборе случаев.
+затем удаляет черновик. Второй вызов — с одноразовым ключом загрузки и входом `upload-cert-sha256` (только артефакты
+прогона): APK должен быть подписан ключом приложения, AAB — ровно одним сертификатом, ключом загрузки. Отдельная задача
+прогоняет `tests/alias-guard-test.sh` (проверки до сборки: alias, режим ключа загрузки) и `tests/upload-resign-test.sh`
+(переподпись синтетического AAB) — их же можно запустить локально, нужны JDK, zip и unzip.
 
 ## Версии workflow
 
