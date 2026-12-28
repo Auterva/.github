@@ -243,23 +243,26 @@ jobs:
           fi
 
           work="$RUNNER_TEMP/source-archive"
-          rm -rf "$work" && mkdir -p "$work/parts"
-          export SOURCE_PARTS="$work/parts"
+          rm -rf "$work" && mkdir -p "$work"
           git archive --format=tar --prefix="$SOURCE_PREFIX/" -o "$work/source.tar" HEAD
-          # $displaypath — путь подмодуля от корня репозитория, в том числе для вложенных.
+          # Пути подмодулей от корня (в том числе вложенных) в порядке обхода, через NUL. Каждый подмодуль
+          # архивируется в один и тот же временный файл и сразу дописывается: имена частей не выводятся
+          # из путей, поэтому разные пути (a/b и a_b) не могут затереть друг друга.
           # shellcheck disable=SC2016
-          git submodule foreach --quiet --recursive \
-            'git archive --format=tar --prefix="$SOURCE_PREFIX/$displaypath/" -o "$SOURCE_PARTS/$(printf %s "$displaypath" | tr / _).tar" HEAD'
-          for part in "$work"/parts/*.tar; do
-            [[ -f "$part" ]] || continue
-            tar --concatenate -f "$work/source.tar" "$part"
-          done
+          git submodule foreach --quiet --recursive 'printf "%s\0" "$displaypath"' > "$work/modules"
+          archived=0
+          while IFS= read -r -d '' path; do
+            git -C "$path" archive --format=tar --prefix="$SOURCE_PREFIX/$path/" -o "$work/part.tar" HEAD
+            tar --concatenate -f "$work/source.tar" "$work/part.tar"
+            archived=$((archived + 1))
+          done < "$work/modules"
+          modules="$(grep -c . <<<"$status" || true)"
+          (( archived == modules )) || fail "В архив попало подмодулей $archived из $modules."
           # -n: без имени и времени в заголовке gzip, архив одного коммита побайтно повторяется.
           gzip -n -9 -c "$work/source.tar" > "$work/$name"
-          rm -rf "$work/source.tar" "$work/parts"
+          rm -f "$work/source.tar" "$work/part.tar" "$work/modules"
 
           files="$(tar -tzf "$work/$name" | grep -cv '/$')"
-          modules="$(grep -c . <<<"$status" || true)"
           echo "Архив $name: $files файлов, подмодулей $modules, $(du -h "$work/$name" | cut -f1)"
           {
             echo "file=$work/$name"

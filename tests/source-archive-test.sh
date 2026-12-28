@@ -90,5 +90,16 @@ echo moved > "$tmp/app/core/lib/lib.txt"
 git -C "$tmp/app/core/lib" commit -qam moved
 if step_run "$tmp/app" Auterva/famvpn-android 1.0.1; then bad "подмодуль не на записанном коммите, а шаг прошёл"; else ok; fi
 
+# 6. Разные пути, совпадающие после замены «/» на «_» (a/b и a_b), — в архиве оба подмодуля целиком.
+mk one
+mk two
+mk pair
+git -C "$tmp/pair" submodule -q add "$tmp/one" a/b && git -C "$tmp/pair" submodule -q add "$tmp/two" a_b \
+  && git -C "$tmp/pair" commit -qm 'a/b и a_b'
+if step_run "$tmp/pair" Auterva/pair 2.0.0; then ok; else bad "a/b и a_b: шаг упал: $(cat "$tmp/runner/log")"; fi
+[[ "$(tar -xzOf "$(out file)" pair-2.0.0/a/b/one.txt 2>/dev/null)" == one ]] && ok || bad "в архиве нет a/b/one.txt или он не тот"
+[[ "$(tar -xzOf "$(out file)" pair-2.0.0/a_b/two.txt 2>/dev/null)" == two ]] && ok || bad "в архиве нет a_b/two.txt или он не тот"
+grep -q 'подмодулей 2' "$tmp/runner/log" && ok || bad "в сводке не 2 подмодуля: $(cat "$tmp/runner/log")"
+
 echo "Проверка архива исходников: прошло $pass, упало $failed"
 (( failed == 0 ))
