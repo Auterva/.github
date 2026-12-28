@@ -8,7 +8,8 @@
 - `README.md` — что это, как собрать и запустить.
 - `LICENSE` — для кода продуктов: `Copyright (c) <год> Auterva. All rights reserved.` (proprietary).
 - `SECURITY.md` — не нужен: GitHub показывает общий из `Auterva/.github`. Свой — только если правила другие.
-- `.github/CODEOWNERS` — `* @mishonin-n`.
+- `.github/CODEOWNERS` — не кладём: обязательного ревью по владельцам кода нет, а в публичном репозитории
+  файл показывает личный логин (решение владельца 2026-12-28).
 - Шаблоны issue/PR — общие из `Auterva/.github`, свои не нужны.
 - Android — `.github/workflows/android-release.yml` из `workflow-templates/` (см. [android-release.md](android-release.md)).
 
