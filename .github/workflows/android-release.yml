@@ -222,8 +222,22 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           EXPECTED_CERT: ${{ steps.version.outputs.cert-sha256 }}
+          APP_NAME: ${{ inputs.app-name }}
+          VERSION_NAME: ${{ steps.version.outputs.version-name }}
+          VERSION_CODE: ${{ steps.version.outputs.version-code }}
+          RELEASE_REPOSITORY: ${{ inputs.release-repository || github.repository }}
         run: |
           set -euo pipefail
+          # GitHub маскирует значение секрета во всех логах и выходах: выход задачи, в котором встречается alias,
+          # отбрасывается («Skip output … since it may contain secret»), и публикация не найдёт артефакт (PLG-114).
+          [[ -n "$ANDROID_KEY_ALIAS" ]] || { echo "::error::Секрет ANDROID_KEY_ALIAS пуст."; exit 1; }
+          for output in "$APP_NAME-$VERSION_NAME.apk" "$APP_NAME-$VERSION_NAME-android" "$VERSION_CODE" "$EXPECTED_CERT" \
+            "https://github.com/$RELEASE_REPOSITORY/releases/tag/v$VERSION_NAME"; do
+            if [[ "$output" == *"$ANDROID_KEY_ALIAS"* ]]; then
+              echo "::error::Alias ключа (секрет ANDROID_KEY_ALIAS) входит в выход workflow — имя APK или артефакта, версию, отпечаток или ссылку на релиз; GitHub замаскирует секрет, и выход пропадёт. Переименуйте ключ в <app>-release-key (keytool -changealias, отпечаток не меняется) и обновите ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS и вложение в базе секретов. См. docs/android-release.md."
+              exit 1
+            fi
+          done
           umask 077
           keystore="$RUNNER_TEMP/release.keystore"
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$keystore"

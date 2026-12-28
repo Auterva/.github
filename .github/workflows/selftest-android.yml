@@ -10,11 +10,13 @@ on:
       - .github/workflows/android-release.yml
       - .github/workflows/selftest-android.yml
       - tests/fixtures/android-hello/**
+      - tests/alias-guard-test.sh
   pull_request:
     paths:
       - .github/workflows/android-release.yml
       - .github/workflows/selftest-android.yml
       - tests/fixtures/android-hello/**
+      - tests/alias-guard-test.sh
   workflow_dispatch:
 
 permissions: {}
@@ -24,6 +26,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  alias-guard:
+    name: Проверка alias ключа
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Получить код
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: alias не входит в выходы workflow (PLG-114)
+        run: bash tests/alias-guard-test.sh .github/workflows/android-release.yml
+
   keygen:
     name: Одноразовый ключ подписи
     runs-on: ubuntu-latest
@@ -69,7 +85,8 @@ jobs:
     secrets:
       ANDROID_KEYSTORE_BASE64: ${{ needs.keygen.outputs.keystore }}
       ANDROID_KEYSTORE_PASSWORD: ${{ needs.keygen.outputs.password }}
-      ANDROID_KEY_ALIAS: selftest
+      # Как у приложений: alias <app>-release-key, секретом. Выходы с именем приложения не должны пропасть (PLG-114).
+      ANDROID_KEY_ALIAS: hello-release-key
 
   verify:
     name: Проверить как пользователь
@@ -85,7 +102,23 @@ jobs:
       VERSION_NAME: ${{ needs.release.outputs.version-name }}
       VERSION_CODE: ${{ needs.release.outputs.version-code }}
       CERT: ${{ needs.release.outputs.cert-sha256 }}
+      ARTIFACT: ${{ needs.release.outputs.artifact-name }}
+      EXPECTED_VERSION: 0.1.${{ github.run_number }}
+      EXPECTED_CERT: ${{ needs.keygen.outputs.cert-sha256 }}
     steps:
+      # Выход, в котором встречается значение секрета (alias ключа), GitHub отбрасывает — он приходит пустым,
+      # а download-artifact без имени скачал бы всё подряд. Поэтому выходы сверяются явно (PLG-114).
+      - name: Выходы общего workflow не пропали
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$VERSION_NAME" == "$EXPECTED_VERSION" ]] || fail "version-name «$VERSION_NAME», ожидалось $EXPECTED_VERSION."
+          [[ "$APK" == "hello-$EXPECTED_VERSION.apk" ]] || fail "apk-name «$APK», ожидалось hello-$EXPECTED_VERSION.apk."
+          [[ "$ARTIFACT" == "hello-$EXPECTED_VERSION-android" ]] || fail "artifact-name «$ARTIFACT», ожидалось hello-$EXPECTED_VERSION-android."
+          [[ "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]] || fail "version-code «$VERSION_CODE» пуст или не число."
+          [[ "$CERT" == "$EXPECTED_CERT" ]] || fail "cert-sha256 «$CERT» не совпал с ключом прогона."
+          echo "Выходы на месте: $ARTIFACT, $APK, $VERSION_NAME ($VERSION_CODE)"
+
       - name: Скачать файлы выпуска
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

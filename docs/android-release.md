@@ -24,12 +24,21 @@
    |---|---|
    | `ANDROID_KEYSTORE_BASE64` | `base64 -w0 app.keystore` |
    | `ANDROID_KEYSTORE_PASSWORD` | пароль keystore |
-   | `ANDROID_KEY_ALIAS` | alias ключа |
+   | `ANDROID_KEY_ALIAS` | alias ключа — `<app>-release-key`, **не имя приложения** (см. ниже) |
    | `ANDROID_KEY_PASSWORD` | пароль ключа, если отличается от пароля keystore |
    | `RELEASE_APP_ID`, `RELEASE_APP_PRIVATE_KEY` | GitHub App организации с правом `contents: write` в `<app>-releases` |
    | `RELEASE_TOKEN` | вместо GitHub App — fine-grained токен с тем же правом |
 
 4. Создать публичный `Auterva/<app>-releases` с README (отпечаток сертификата, как проверить, Obtainium).
+
+> **Alias ключа не должен входить в выходы workflow.** GitHub маскирует значение секрета во всех логах и выходах:
+> если `ANDROID_KEY_ALIAS` равен имени приложения (`dostato`), имя превращается в `***`, а выходы задачи сборки
+> с ним (`artifact-name` `<app>-X.Y.Z-android`, `apk-name`, `release-url`) GitHub отбрасывает — публикация не найдёт
+> артефакт. То же, если alias — часть версии, отпечатка, ссылки на релиз или слова `android`. Правило — alias
+> `<app>-release-key` (так делает `scripts/new-android-keystore.sh`). Workflow проверяет это до сборки и падает
+> с ошибкой. Переименовать alias готового ключа можно без смены отпечатка:
+> `keytool -changealias -keystore <файл> -alias <старый> -destalias <app>-release-key`, затем обновить вложение
+> в базе секретов, `ANDROID_KEYSTORE_BASE64` и `ANDROID_KEY_ALIAS` (PLG-114).
 
 ## Параметры
 
@@ -71,6 +80,7 @@ Workflow запускает `bash <build-script>` из `working-directory` с п
 ## Что проверяется до публикации
 
 - версия в формате SemVer, тег совпадает с версией, `versionCode` в пределах и больше, чем у последнего релиза;
+- alias ключа не пуст и не входит в имя APK, имя артефакта, версию, отпечаток и ссылку на релиз (иначе GitHub замаскирует выходы);
 - keystore открывается, alias — приватный ключ, не отладочный, отпечаток совпадает с `cert-sha256`;
 - APK подписан схемой v2/v3, один подписант, тот же сертификат; пакет, `versionCode`, `versionName` совпадают; не debuggable;
 - AAB подписан тем же сертификатом;
@@ -143,8 +153,9 @@ scripts/new-android-keystore.sh dostato Auterva/dostato
 ## Самопроверка
 
 [`selftest-android.yml`](../.github/workflows/selftest-android.yml) на каждое изменение workflow собирает тестовое приложение
-с одноразовым ключом, публикует черновик релиза, проверяет суммы, подпись APK, метаданные, Sigstore и attestation,
-затем удаляет черновик.
+с одноразовым ключом (alias `hello-release-key` секретом, как у приложений), сверяет выходы workflow — версию, имя APK
+и имя артефакта, — публикует черновик релиза, проверяет суммы, подпись APK, метаданные, Sigstore и attestation,
+затем удаляет черновик. Отдельная задача прогоняет `tests/alias-guard-test.sh` — проверку alias на наборе случаев.
 
 ## Версии workflow
 
