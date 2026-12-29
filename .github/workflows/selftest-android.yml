@@ -1,6 +1,8 @@
-# Самопроверка android-release.yml на тестовом приложении tests/fixtures/android-hello:
-# одноразовый ключ → сборка и подпись через общий workflow → черновик релиза в этом репозитории →
-# проверка файлов так, как проверит пользователь → удаление черновика.
+# Самопроверка android-release.yml на тестовом приложении tests/fixtures/android-hello, в двух режимах:
+# - без ключа загрузки: одноразовый ключ → сборка и подпись через общий workflow → черновик релиза в этом репозитории →
+#   проверка файлов так, как проверит пользователь (APK и AAB — ключом приложения) → удаление черновика;
+# - с ключом загрузки Google Play (PLG-61): второй одноразовый ключ, вход upload-cert-sha256 → APK ключом приложения,
+#   AAB — ключом загрузки; только артефакты прогона, без релиза.
 name: Selftest android-release
 
 on:
@@ -10,11 +12,15 @@ on:
       - .github/workflows/android-release.yml
       - .github/workflows/selftest-android.yml
       - tests/fixtures/android-hello/**
+      - tests/alias-guard-test.sh
+      - tests/upload-resign-test.sh
   pull_request:
     paths:
       - .github/workflows/android-release.yml
       - .github/workflows/selftest-android.yml
       - tests/fixtures/android-hello/**
+      - tests/alias-guard-test.sh
+      - tests/upload-resign-test.sh
   workflow_dispatch:
 
 permissions: {}
@@ -24,6 +30,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  alias-guard:
+    name: Проверки ключей до сборки и переподпись AAB
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Получить код
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: alias не входит в выходы workflow (PLG-114), режим ключа загрузки (PLG-61)
+        run: bash tests/alias-guard-test.sh .github/workflows/android-release.yml
+      - name: AAB переподписывается ключом загрузки (PLG-61)
+        run: bash tests/upload-resign-test.sh .github/workflows/android-release.yml
+
   keygen:
     name: Одноразовый ключ подписи
     runs-on: ubuntu-latest
@@ -32,6 +54,9 @@ jobs:
       keystore: ${{ steps.key.outputs.keystore }}
       password: ${{ steps.key.outputs.password }}
       cert-sha256: ${{ steps.key.outputs.cert-sha256 }}
+      upload-keystore: ${{ steps.upload.outputs.keystore }}
+      upload-password: ${{ steps.upload.outputs.password }}
+      upload-cert-sha256: ${{ steps.upload.outputs.cert-sha256 }}
     steps:
       - name: Создать keystore (только для этого прогона)
         id: key
@@ -39,12 +64,28 @@ jobs:
           set -euo pipefail
           password="$(openssl rand -hex 16)"
           keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$RUNNER_TEMP/selftest.p12" \
-            -alias selftest -keyalg EC -groupname secp256r1 -sigalg SHA256withECDSA -validity 9200 \
+            -alias hello-release-key -keyalg EC -groupname secp256r1 -sigalg SHA256withECDSA -validity 9200 \
             -dname "CN=Auterva selftest, O=Auterva" -storepass "$password" -keypass "$password"
-          cert="$(keytool -list -v -keystore "$RUNNER_TEMP/selftest.p12" -storepass "$password" -alias selftest \
+          cert="$(keytool -list -v -keystore "$RUNNER_TEMP/selftest.p12" -storepass "$password" -alias hello-release-key \
             | grep -m1 -E '^\s*SHA256:' | sed -E 's/^\s*SHA256:\s*//')"
           {
             echo "keystore=$(base64 -w0 "$RUNNER_TEMP/selftest.p12")"
+            echo "password=$password"
+            echo "cert-sha256=$cert"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Создать ключ загрузки Google Play (только для этого прогона)
+        id: upload
+        run: |
+          set -euo pipefail
+          password="$(openssl rand -hex 16)"
+          keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$RUNNER_TEMP/upload.p12" \
+            -alias hello-upload-key -keyalg EC -groupname secp256r1 -sigalg SHA256withECDSA -validity 9200 \
+            -dname "CN=Auterva selftest upload, O=Auterva" -storepass "$password" -keypass "$password"
+          cert="$(keytool -list -v -keystore "$RUNNER_TEMP/upload.p12" -storepass "$password" -alias hello-upload-key \
+            | grep -m1 -E '^\s*SHA256:' | sed -E 's/^\s*SHA256:\s*//')"
+          {
+            echo "keystore=$(base64 -w0 "$RUNNER_TEMP/upload.p12")"
             echo "password=$password"
             echo "cert-sha256=$cert"
           } >> "$GITHUB_OUTPUT"
@@ -69,7 +110,83 @@ jobs:
     secrets:
       ANDROID_KEYSTORE_BASE64: ${{ needs.keygen.outputs.keystore }}
       ANDROID_KEYSTORE_PASSWORD: ${{ needs.keygen.outputs.password }}
-      ANDROID_KEY_ALIAS: selftest
+      # Как у приложений: alias <app>-release-key, секретом. Выходы с именем приложения не должны пропасть (PLG-114).
+      ANDROID_KEY_ALIAS: hello-release-key
+
+  release-upload:
+    name: Общий workflow с ключом загрузки
+    needs: keygen
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/android-release.yml
+    with:
+      app-name: hello
+      application-id: com.auterva.hello
+      version-name: 0.1.${{ github.run_number }}-upload
+      cert-sha256: ${{ needs.keygen.outputs.cert-sha256 }}
+      upload-cert-sha256: ${{ needs.keygen.outputs.upload-cert-sha256 }}
+      working-directory: tests/fixtures/android-hello
+      publish: false
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ needs.keygen.outputs.keystore }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ needs.keygen.outputs.password }}
+      ANDROID_KEY_ALIAS: hello-release-key
+      ANDROID_UPLOAD_KEYSTORE_BASE64: ${{ needs.keygen.outputs.upload-keystore }}
+      ANDROID_UPLOAD_KEYSTORE_PASSWORD: ${{ needs.keygen.outputs.upload-password }}
+      ANDROID_UPLOAD_KEY_ALIAS: hello-upload-key
+
+  verify-upload:
+    name: Проверить режим ключа загрузки
+    needs: [keygen, release-upload]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      APK: ${{ needs.release-upload.outputs.apk-name }}
+      ARTIFACT: ${{ needs.release-upload.outputs.artifact-name }}
+      CERT: ${{ needs.release-upload.outputs.cert-sha256 }}
+      UPLOAD_CERT: ${{ needs.release-upload.outputs.upload-cert-sha256 }}
+      EXPECTED_VERSION: 0.1.${{ github.run_number }}-upload
+      EXPECTED_CERT: ${{ needs.keygen.outputs.cert-sha256 }}
+      EXPECTED_UPLOAD_CERT: ${{ needs.keygen.outputs.upload-cert-sha256 }}
+    steps:
+      - name: Выходы общего workflow
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$APK" == "hello-$EXPECTED_VERSION.apk" ]] || fail "apk-name «$APK», ожидалось hello-$EXPECTED_VERSION.apk."
+          [[ "$ARTIFACT" == "hello-$EXPECTED_VERSION-android" ]] || fail "artifact-name «$ARTIFACT», ожидалось hello-$EXPECTED_VERSION-android."
+          [[ "$CERT" == "$EXPECTED_CERT" ]] || fail "cert-sha256 «$CERT» не совпал с ключом приложения."
+          [[ "$UPLOAD_CERT" == "$EXPECTED_UPLOAD_CERT" ]] || fail "upload-cert-sha256 «$UPLOAD_CERT» не совпал с ключом загрузки."
+
+      - name: Скачать файлы сборки
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.release-upload.outputs.artifact-name }}
+          path: dist
+
+      - name: APK — ключом приложения, AAB — ключом загрузки
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          ls -la
+          sha256sum -c --strict SHA256SUMS.txt
+          hex() { tr -d ':' <<<"$1" | tr '[:upper:]' '[:lower:]'; }
+
+          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          "$build_tools/apksigner" verify --print-certs "$APK" | tee apksigner.txt
+          grep -q "certificate SHA-256 digest: $(hex "$CERT")" apksigner.txt || fail "APK подписан не ключом приложения."
+
+          aab="hello-$EXPECTED_VERSION.aab"
+          jarsigner -verify "$aab" | grep -q 'jar verified' || fail "AAB не прошёл jarsigner -verify."
+          mapfile -t certs < <(keytool -printcert -jarfile "$aab" | grep -E '^\s*SHA256:' | sed -E 's/^\s*SHA256:\s*//' | sort -u)
+          (( ${#certs[@]} == 1 )) || fail "У AAB ${#certs[@]} сертификат(ов), ожидался один."
+          [[ "$(hex "${certs[0]}")" == "$(hex "$EXPECTED_UPLOAD_CERT")" ]] || fail "AAB подписан ${certs[0]}, ожидался ключ загрузки $EXPECTED_UPLOAD_CERT."
+          echo "APK: ключ приложения $CERT; AAB: ключ загрузки ${certs[0]}"
 
   verify:
     name: Проверить как пользователь
@@ -85,7 +202,25 @@ jobs:
       VERSION_NAME: ${{ needs.release.outputs.version-name }}
       VERSION_CODE: ${{ needs.release.outputs.version-code }}
       CERT: ${{ needs.release.outputs.cert-sha256 }}
+      UPLOAD_CERT: ${{ needs.release.outputs.upload-cert-sha256 }}
+      ARTIFACT: ${{ needs.release.outputs.artifact-name }}
+      EXPECTED_VERSION: 0.1.${{ github.run_number }}
+      EXPECTED_CERT: ${{ needs.keygen.outputs.cert-sha256 }}
     steps:
+      # Выход, в котором встречается значение секрета (alias ключа), GitHub отбрасывает — он приходит пустым,
+      # а download-artifact без имени скачал бы всё подряд. Поэтому выходы сверяются явно (PLG-114).
+      - name: Выходы общего workflow не пропали
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$VERSION_NAME" == "$EXPECTED_VERSION" ]] || fail "version-name «$VERSION_NAME», ожидалось $EXPECTED_VERSION."
+          [[ "$APK" == "hello-$EXPECTED_VERSION.apk" ]] || fail "apk-name «$APK», ожидалось hello-$EXPECTED_VERSION.apk."
+          [[ "$ARTIFACT" == "hello-$EXPECTED_VERSION-android" ]] || fail "artifact-name «$ARTIFACT», ожидалось hello-$EXPECTED_VERSION-android."
+          [[ "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]] || fail "version-code «$VERSION_CODE» пуст или не число."
+          [[ "$CERT" == "$EXPECTED_CERT" ]] || fail "cert-sha256 «$CERT» не совпал с ключом прогона."
+          [[ -z "$UPLOAD_CERT" ]] || fail "upload-cert-sha256 «$UPLOAD_CERT» без входа upload-cert-sha256 — ожидалось пусто."
+          echo "Выходы на месте: $ARTIFACT, $APK, $VERSION_NAME ($VERSION_CODE)"
+
       - name: Скачать файлы выпуска
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -106,6 +241,13 @@ jobs:
           "$build_tools/apksigner" verify --print-certs "$APK" | tee apksigner.txt
           want="$(tr -d ':' <<<"$CERT" | tr '[:upper:]' '[:lower:]')"
           grep -q "certificate SHA-256 digest: $want" apksigner.txt
+
+          # Без ключа загрузки AAB подписан ключом приложения, как раньше.
+          aab="hello-$VERSION_NAME.aab"
+          jarsigner -verify "$aab" | grep -q 'jar verified'
+          mapfile -t aab_certs < <(keytool -printcert -jarfile "$aab" | grep -E '^\s*SHA256:' | sed -E 's/^\s*SHA256:\s*//' | tr -d ':' | tr '[:upper:]' '[:lower:]' | sort -u)
+          (( ${#aab_certs[@]} == 1 )) && [[ "${aab_certs[0]}" == "$want" ]] \
+            || { echo "::error::AAB подписан ${aab_certs[*]:-ничем}, ожидался ключ приложения $want."; exit 1; }
 
           meta=hello-site-update.json
           jq -e --arg apk "$APK" --arg v "$VERSION_NAME" --argjson c "$VERSION_CODE" \
