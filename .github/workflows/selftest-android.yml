@@ -16,6 +16,7 @@ on:
       - tests/alias-guard-test.sh
       - tests/upload-resign-test.sh
       - tests/source-archive-test.sh
+      - tests/latest-release-test.sh
   pull_request:
     paths:
       - .github/workflows/android-release.yml
@@ -24,6 +25,7 @@ on:
       - tests/alias-guard-test.sh
       - tests/upload-resign-test.sh
       - tests/source-archive-test.sh
+      - tests/latest-release-test.sh
   workflow_dispatch:
 
 permissions: {}
@@ -50,6 +52,8 @@ jobs:
         run: bash tests/upload-resign-test.sh .github/workflows/android-release.yml
       - name: архив исходников с вложенными подмодулями (PLG-115)
         run: bash tests/source-archive-test.sh .github/workflows/android-release.yml
+      - name: последний релиз и рост versionCode, первый выпуск без ложного предупреждения (PLG-116)
+        run: bash tests/latest-release-test.sh .github/workflows/android-release.yml
 
   keygen:
     name: Одноразовый ключ подписи
