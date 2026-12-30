@@ -19,7 +19,8 @@
 # проверяет подпись, пакет и версию готового APK/AAB, считает SHA-256, пишет <app>-site-update.json,
 # подписывает файлы Sigstore (и attestation GitHub в публичных репозиториях), публикует GitHub Release.
 # По параметрам добавляет копию APK под постоянным именем <app>-latest.apk (latest-asset) и архив исходников
-# версии вместе с подмодулями (source-archive, для GPL-форков).
+# версии вместе с подмодулями (source-archive, для GPL-форков; source-archive-script — архив строит скрипт приложения).
+# Приватный подмодуль своей организации получает по deploy key из секрета SUBMODULES_SSH_KEY.
 # Договор со сборочным скриптом и проверка пользователем — docs/android-release.md.
 
 name: Android release (reusable)
@@ -98,6 +99,14 @@ on:
         description: Приложить архив исходников версии <repo>-X.Y.Z-source.tar.gz (git archive коммита вместе с подмодулями; для GPL-форков)
         type: boolean
         default: false
+      source-archive-script:
+        description: >-
+          Скрипт приложения, который строит архив исходников вместо встроенного git archive (путь от корня
+          репозитория; только вместе с source-archive). Вызывается до сборки как «bash <скрипт> X.Y.Z <папка>» и
+          обязан положить в папку ровно <repo>-X.Y.Z-source.tar.gz, всё внутри — под <repo>-X.Y.Z/. Для форков,
+          где из подмодуля публикуется только часть. Пусто — встроенный архив коммита и всех подмодулей целиком
+        type: string
+        default: ''
     secrets:
       ANDROID_KEYSTORE_BASE64:
         description: Keystore приложения в base64
@@ -131,6 +140,12 @@ on:
         required: false
       RELEASE_TOKEN:
         description: Токен с правом contents:write в release-repository (если нет GitHub App)
+        required: false
+      SUBMODULES_SSH_KEY:
+        description: >-
+          Приватный SSH deploy key (только чтение) приватного подмодуля из организации этого репозитория. Задан —
+          подмодули (с вложенными) получаются отдельным шагом, URL https://github.com/<организация>/… — по этому
+          ключу через SSH, остальные — анонимно по HTTPS. Один ключ — один приватный репозиторий
         required: false
     outputs:
       version-name:
@@ -187,7 +202,31 @@ jobs:
         with:
           persist-credentials: false
           # Архиву исходников нужны подмодули ровно тех коммитов, что записаны в коммите выпуска.
-          submodules: ${{ inputs.source-archive && 'recursive' || 'false' }}
+          # С SUBMODULES_SSH_KEY подмодули получает следующий шаг: токену прогона закрыт приватный подмодуль.
+          submodules: ${{ inputs.source-archive && secrets.SUBMODULES_SSH_KEY == '' && 'recursive' || 'false' }}
+
+      - name: Получить подмодули (SUBMODULES_SSH_KEY)
+        env:
+          SUBMODULES_SSH_KEY: ${{ secrets.SUBMODULES_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SUBMODULES_SSH_KEY" ]]; then
+            echo "SUBMODULES_SSH_KEY не задан — подмодули, если нужны, получил checkout."
+            exit 0
+          fi
+          key="$RUNNER_TEMP/submodules.key"
+          hosts="$RUNNER_TEMP/github-known-hosts"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$SUBMODULES_SSH_KEY" > "$key")
+          # Ключ хоста github.com — опубликованный GitHub (api.github.com/meta), а не ssh-keyscan прогона.
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$hosts -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519"
+          # Только репозитории своей организации — через SSH этим ключом (-c действует и на вложенные подмодули,
+          # в .git/config не пишется); сторонние публичные подмодули — анонимно по HTTPS.
+          prefix="https://github.com/$GITHUB_REPOSITORY_OWNER/"
+          git -c "url.git@github.com:$GITHUB_REPOSITORY_OWNER/.insteadOf=$prefix" \
+            submodule update --init --recursive --depth=1
+          git submodule status --recursive
 
       - name: Проверить параметры и версию
         id: version
@@ -200,10 +239,15 @@ jobs:
           INPUT_UPLOAD_CERT_SHA256: ${{ inputs.upload-cert-sha256 }}
           WORKING_DIRECTORY: ${{ inputs.working-directory }}
           BUILD_SCRIPT: ${{ inputs.build-script }}
+          SOURCE_ARCHIVE: ${{ inputs.source-archive }}
+          SOURCE_ARCHIVE_SCRIPT: ${{ inputs.source-archive-script }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
 
+          if [[ -n "${SOURCE_ARCHIVE_SCRIPT:-}" && "${SOURCE_ARCHIVE:-}" != true ]]; then
+            fail "source-archive-script задан без source-archive: true — архив не был бы построен."
+          fi
           [[ "$APP_NAME" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || fail "app-name «$APP_NAME»: только строчные латинские буквы, цифры и дефис."
           [[ "$APPLICATION_ID" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$ ]] || fail "application-id «$APPLICATION_ID» не похож на имя пакета Android."
 
@@ -261,6 +305,7 @@ jobs:
         if: inputs.source-archive
         env:
           VERSION_NAME: ${{ steps.version.outputs.version-name }}
+          SOURCE_ARCHIVE_SCRIPT: ${{ inputs.source-archive-script }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
@@ -280,23 +325,41 @@ jobs:
 
           work="$RUNNER_TEMP/source-archive"
           rm -rf "$work" && mkdir -p "$work"
-          git archive --format=tar --prefix="$SOURCE_PREFIX/" -o "$work/source.tar" HEAD
-          # Пути подмодулей от корня (в том числе вложенных) в порядке обхода, через NUL. Каждый подмодуль
-          # архивируется в один и тот же временный файл и сразу дописывается: имена частей не выводятся
-          # из путей, поэтому разные пути (a/b и a_b) не могут затереть друг друга.
-          # shellcheck disable=SC2016
-          git submodule foreach --quiet --recursive 'printf "%s\0" "$displaypath"' > "$work/modules"
-          archived=0
-          while IFS= read -r -d '' path; do
-            git -C "$path" archive --format=tar --prefix="$SOURCE_PREFIX/$path/" -o "$work/part.tar" HEAD
-            tar --concatenate -f "$work/source.tar" "$work/part.tar"
-            archived=$((archived + 1))
-          done < "$work/modules"
           modules="$(grep -c . <<<"$status" || true)"
-          (( archived == modules )) || fail "В архив попало подмодулей $archived из $modules."
-          # -n: без имени и времени в заголовке gzip, архив одного коммита побайтно повторяется.
-          gzip -n -9 -c "$work/source.tar" > "$work/$name"
-          rm -f "$work/source.tar" "$work/part.tar" "$work/modules"
+          script="${SOURCE_ARCHIVE_SCRIPT:-}"
+          if [[ -n "$script" ]]; then
+            # Архив строит скрипт приложения (source-archive-script): например, из подмодуля — только то, что
+            # входит в сборку. Workflow проверяет имя, префикс и отсутствие .git.
+            case "$script" in
+              /*|*..*) fail "source-archive-script должен быть путём внутри репозитория без «..».";;
+            esac
+            [[ -f "$script" ]] || fail "Скрипт архива $script не найден."
+            echo "Архив строит $script"
+            bash "$script" "$VERSION_NAME" "$work" || fail "Скрипт архива $script упал."
+            made="$(find "$work" -mindepth 1 -maxdepth 1 -printf '%f\n')"
+            [[ "$made" == "$name" ]] || fail "Скрипт архива должен положить ровно $name, а положил: ${made:-ничего}."
+            listing="$(tar -tzf "$work/$name")" || fail "$name — не архив tar.gz."
+            outside="$(awk -v p="$SOURCE_PREFIX/" 'index($0, p) != 1' <<<"$listing")"
+            [[ -z "$outside" ]] || fail "В архиве файлы вне $SOURCE_PREFIX/: $(head -3 <<<"$outside" | tr '\n' ' ')"
+            if grep -qE '(^|/)\.git(/|$)' <<<"$listing"; then fail "В архиве есть .git."; fi
+          else
+            git archive --format=tar --prefix="$SOURCE_PREFIX/" -o "$work/source.tar" HEAD
+            # Пути подмодулей от корня (в том числе вложенных) в порядке обхода, через NUL. Каждый подмодуль
+            # архивируется в один и тот же временный файл и сразу дописывается: имена частей не выводятся
+            # из путей, поэтому разные пути (a/b и a_b) не могут затереть друг друга.
+            # shellcheck disable=SC2016
+            git submodule foreach --quiet --recursive 'printf "%s\0" "$displaypath"' > "$work/modules"
+            archived=0
+            while IFS= read -r -d '' path; do
+              git -C "$path" archive --format=tar --prefix="$SOURCE_PREFIX/$path/" -o "$work/part.tar" HEAD
+              tar --concatenate -f "$work/source.tar" "$work/part.tar"
+              archived=$((archived + 1))
+            done < "$work/modules"
+            (( archived == modules )) || fail "В архив попало подмодулей $archived из $modules."
+            # -n: без имени и времени в заголовке gzip, архив одного коммита побайтно повторяется.
+            gzip -n -9 -c "$work/source.tar" > "$work/$name"
+            rm -f "$work/source.tar" "$work/part.tar" "$work/modules"
+          fi
 
           files="$(tar -tzf "$work/$name" | grep -cv '/$')"
           echo "Архив $name: $files файлов, подмодулей $modules, $(du -h "$work/$name" | cut -f1)"

@@ -3,7 +3,8 @@
 # Секреты репозитория: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
 # ANDROID_KEY_PASSWORD (если отличается), RELEASE_APP_ID + RELEASE_APP_PRIVATE_KEY (публикация в другой репозиторий);
 # для Google Play с отдельным ключом загрузки — ANDROID_UPLOAD_KEYSTORE_BASE64, ANDROID_UPLOAD_KEYSTORE_PASSWORD,
-# ANDROID_UPLOAD_KEY_ALIAS (scripts/new-android-keystore.sh --upload) и вход upload-cert-sha256.
+# ANDROID_UPLOAD_KEY_ALIAS (scripts/new-android-keystore.sh --upload) и вход upload-cert-sha256;
+# приватный подмодуль организации — SUBMODULES_SSH_KEY (deploy key на чтение, docs/android-release.md).
 name: Android release
 
 on:
@@ -32,4 +33,5 @@ jobs:
       publish: ${{ github.ref_type == 'tag' }}
       # latest-asset: true                  # <app>-latest.apk — ссылка releases/latest/download/<app>-latest.apk
       # source-archive: true                # архив исходников версии с подмодулями (GPL-форки)
+      # source-archive-script: scripts/source-archive.sh   # архив строит скрипт приложения (часть подмодуля)
     secrets: inherit
