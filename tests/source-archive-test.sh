@@ -32,12 +32,13 @@ pass=0 failed=0
 ok() { pass=$((pass + 1)); }
 bad() { failed=$((failed + 1)); echo "FAIL: $1"; }
 
-# Запуск шага: $1 — папка репозитория, $2 — GITHUB_REPOSITORY, $3 — версия. Код возврата шага.
+# Запуск шага: $1 — папка репозитория, $2 — GITHUB_REPOSITORY, $3 — версия, $4 — source-archive-script (пусто —
+# встроенный архив). Код возврата шага.
 step_run() {
   rm -rf "$tmp/runner" && mkdir -p "$tmp/runner"
   : > "$tmp/runner/output"
-  (cd "$1" && GITHUB_REPOSITORY="$2" VERSION_NAME="$3" RUNNER_TEMP="$tmp/runner" GITHUB_OUTPUT="$tmp/runner/output" \
-    bash -e -c "$run") > "$tmp/runner/log" 2>&1
+  (cd "$1" && GITHUB_REPOSITORY="$2" VERSION_NAME="$3" SOURCE_ARCHIVE_SCRIPT="${4:-}" RUNNER_TEMP="$tmp/runner" \
+    GITHUB_OUTPUT="$tmp/runner/output" bash -e -c "$run") > "$tmp/runner/log" 2>&1
 }
 out() { sed -n "s/^$1=//p" "$tmp/runner/output"; }
 
@@ -100,6 +101,84 @@ if step_run "$tmp/pair" Auterva/pair 2.0.0; then ok; else bad "a/b и a_b: ша�
 [[ "$(tar -xzOf "$(out file)" pair-2.0.0/a/b/one.txt 2>/dev/null)" == one ]] && ok || bad "в архиве нет a/b/one.txt или он не тот"
 [[ "$(tar -xzOf "$(out file)" pair-2.0.0/a_b/two.txt 2>/dev/null)" == two ]] && ok || bad "в архиве нет a_b/two.txt или он не тот"
 grep -q 'подмодулей 2' "$tmp/runner/log" && ok || bad "в сводке не 2 подмодуля: $(cat "$tmp/runner/log")"
+
+# 7. source-archive-script (FVP-49): архив строит скрипт приложения — из подмодуля только часть.
+mk part
+printf 'internal\n' > "$tmp/part/README.md" && git -C "$tmp/part" add . && git -C "$tmp/part" commit -qm readme
+mk fork
+mkdir -p "$tmp/fork/scripts"
+cat > "$tmp/fork/scripts/src.sh" <<'SH'
+#!/usr/bin/env bash
+# Тестовый скрипт архива: $MODE — ok (как надо), name (не то имя), outside (файл вне префикса), git (.git), fail.
+set -euo pipefail
+v="$1" out="$2" p="fork-$1"
+case "${MODE:-ok}" in
+  fail) exit 3;;
+  name) echo x > "$out/other.tar.gz"; exit 0;;
+esac
+git archive --format=tar --prefix="$p/" -o "$out/s.tar" HEAD
+git -C vendor/part archive --format=tar --prefix="$p/vendor/part/" -o "$out/p.tar" HEAD -- part.txt
+tar --concatenate -f "$out/s.tar" "$out/p.tar"
+mkdir -p "$out/x/$p/.git" "$out/x/elsewhere"
+case "${MODE:-ok}" in
+  outside) echo x > "$out/x/elsewhere/f"; tar -rf "$out/s.tar" -C "$out/x" elsewhere/f;;
+  git) echo x > "$out/x/$p/.git/config"; tar -rf "$out/s.tar" -C "$out/x" "$p/.git/config";;
+esac
+gzip -n -c "$out/s.tar" > "$out/$p-source.tar.gz"
+rm -rf "$out/s.tar" "$out/p.tar" "$out/x"
+SH
+git -C "$tmp/fork" submodule -q add "$tmp/part" vendor/part && git -C "$tmp/fork" add . && git -C "$tmp/fork" commit -qm fork
+if step_run "$tmp/fork" Auterva/fork 3.0.0 scripts/src.sh; then ok; else bad "скрипт архива: шаг упал: $(cat "$tmp/runner/log")"; fi
+[[ "$(out name)" == fork-3.0.0-source.tar.gz ]] && ok || bad "скрипт архива: имя «$(out name)»"
+list="$(tar -tzf "$(out file)" 2>/dev/null)"
+grep -qxF fork-3.0.0/vendor/part/part.txt <<<"$list" && ok || bad "скрипт архива: нет части подмодуля"
+grep -qxF fork-3.0.0/vendor/part/README.md <<<"$list" && bad "скрипт архива: подмодуль целиком, а не часть" || ok
+grep -q 'Архив строит scripts/src.sh' "$tmp/runner/log" && ok || bad "скрипт архива: нет строки о скрипте"
+for case in 'fail:упал' 'name:ровно fork-3.0.0-source' 'outside:вне fork-3.0.0/' 'git:есть .git'; do
+  mode="${case%%:*}" want="${case#*:}"
+  if MODE=$mode step_run "$tmp/fork" Auterva/fork 3.0.0 scripts/src.sh; then bad "скрипт архива, $mode: шаг прошёл"; else ok; fi
+  grep -qF "$want" "$tmp/runner/log" && ok || bad "скрипт архива, $mode: нет ошибки «$want»: $(cat "$tmp/runner/log")"
+done
+if step_run "$tmp/fork" Auterva/fork 3.0.0 ../src.sh; then bad "скрипт архива с «..»: шаг прошёл"; else ok; fi
+if step_run "$tmp/fork" Auterva/fork 3.0.0 scripts/none.sh; then bad "нет скрипта архива: шаг прошёл"; else ok; fi
+git clone -q "$tmp/fork" "$tmp/fork-noinit"
+if step_run "$tmp/fork-noinit" Auterva/fork 3.0.0 scripts/src.sh; then bad "скрипт архива без подмодуля: шаг прошёл"; else ok; fi
+grep -q 'Подмодули не получены' "$tmp/runner/log" && ok || bad "скрипт архива без подмодуля: нет понятной ошибки"
+
+# 8. private-submodules (FVP-49): из .gitmodules — только репозитории своей организации, без .git и «/» в конце.
+if python3 -c 'import yaml' 2>/dev/null; then
+  priv="$(python3 -I -c '
+import sys, yaml
+wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+print(next(s for s in wf["jobs"]["build"]["steps"] if s.get("id") == "private")["run"])
+' "$wf")"
+else
+  priv="$(yq '.jobs.build.steps[] | select(.id == "private") | .run' "$wf")"
+fi
+priv_run() {   # $1 — содержимое .gitmodules (пусто — файла нет); код возврата шага, выход — в $tmp/runner/output
+  rm -rf "$tmp/priv" "$tmp/runner" && mkdir -p "$tmp/priv" "$tmp/runner" && : > "$tmp/runner/output"
+  [[ -z "$1" ]] || printf '%s' "$1" > "$tmp/priv/.gitmodules"
+  (cd "$tmp/priv" && GITHUB_REPOSITORY_OWNER=Auterva GITHUB_OUTPUT="$tmp/runner/output" bash -e -c "$priv") \
+    > "$tmp/runner/log" 2>&1
+}
+mods='[submodule "clash"]
+	path = core/clash
+	url = https://github.com/MetaCubeX/mihomo
+[submodule "dpich"]
+	path = core/dpich
+	url = https://github.com/Auterva/dpi-checkers
+[submodule "two"]
+	path = two
+	url = https://github.com/Auterva/two.git
+[submodule "lookalike"]
+	path = lookalike
+	url = https://github.com/AutervaX/evil
+'
+if priv_run "$mods"; then ok; else bad "private: шаг упал: $(cat "$tmp/runner/log")"; fi
+[[ "$(out repositories)" == dpi-checkers,two ]] && ok || bad "private: repositories «$(out repositories)»"
+if priv_run "$(head -3 <<<"$mods")"; then bad "private: без подмодулей организации шаг прошёл"; else ok; fi
+grep -q 'нет подмодулей с адресом' "$tmp/runner/log" && ok || bad "private: нет понятной ошибки: $(cat "$tmp/runner/log")"
+if priv_run ''; then bad "private: без .gitmodules шаг прошёл"; else ok; fi
 
 echo "Проверка архива исходников: прошло $pass, упало $failed"
 (( failed == 0 ))
