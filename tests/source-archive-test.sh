@@ -145,5 +145,40 @@ git clone -q "$tmp/fork" "$tmp/fork-noinit"
 if step_run "$tmp/fork-noinit" Auterva/fork 3.0.0 scripts/src.sh; then bad "скрипт архива без подмодуля: шаг прошёл"; else ok; fi
 grep -q 'Подмодули не получены' "$tmp/runner/log" && ok || bad "скрипт архива без подмодуля: нет понятной ошибки"
 
+# 8. private-submodules (FVP-49): из .gitmodules — только репозитории своей организации, без .git и «/» в конце.
+if python3 -c 'import yaml' 2>/dev/null; then
+  priv="$(python3 -I -c '
+import sys, yaml
+wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+print(next(s for s in wf["jobs"]["build"]["steps"] if s.get("id") == "private")["run"])
+' "$wf")"
+else
+  priv="$(yq '.jobs.build.steps[] | select(.id == "private") | .run' "$wf")"
+fi
+priv_run() {   # $1 — содержимое .gitmodules (пусто — файла нет); код возврата шага, выход — в $tmp/runner/output
+  rm -rf "$tmp/priv" "$tmp/runner" && mkdir -p "$tmp/priv" "$tmp/runner" && : > "$tmp/runner/output"
+  [[ -z "$1" ]] || printf '%s' "$1" > "$tmp/priv/.gitmodules"
+  (cd "$tmp/priv" && GITHUB_REPOSITORY_OWNER=Auterva GITHUB_OUTPUT="$tmp/runner/output" bash -e -c "$priv") \
+    > "$tmp/runner/log" 2>&1
+}
+mods='[submodule "clash"]
+	path = core/clash
+	url = https://github.com/MetaCubeX/mihomo
+[submodule "dpich"]
+	path = core/dpich
+	url = https://github.com/Auterva/dpi-checkers
+[submodule "two"]
+	path = two
+	url = https://github.com/Auterva/two.git
+[submodule "lookalike"]
+	path = lookalike
+	url = https://github.com/AutervaX/evil
+'
+if priv_run "$mods"; then ok; else bad "private: шаг упал: $(cat "$tmp/runner/log")"; fi
+[[ "$(out repositories)" == dpi-checkers,two ]] && ok || bad "private: repositories «$(out repositories)»"
+if priv_run "$(head -3 <<<"$mods")"; then bad "private: без подмодулей организации шаг прошёл"; else ok; fi
+grep -q 'нет подмодулей с адресом' "$tmp/runner/log" && ok || bad "private: нет понятной ошибки: $(cat "$tmp/runner/log")"
+if priv_run ''; then bad "private: без .gitmodules шаг прошёл"; else ok; fi
+
 echo "Проверка архива исходников: прошло $pass, упало $failed"
 (( failed == 0 ))

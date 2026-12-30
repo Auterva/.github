@@ -20,7 +20,7 @@
 # подписывает файлы Sigstore (и attestation GitHub в публичных репозиториях), публикует GitHub Release.
 # По параметрам добавляет копию APK под постоянным именем <app>-latest.apk (latest-asset) и архив исходников
 # версии вместе с подмодулями (source-archive, для GPL-форков; source-archive-script — архив строит скрипт приложения).
-# Приватный подмодуль своей организации получает по deploy key из секрета SUBMODULES_SSH_KEY.
+# Приватные подмодули своей организации (private-submodules) — токеном GitHub App только на чтение.
 # Договор со сборочным скриптом и проверка пользователем — docs/android-release.md.
 
 name: Android release (reusable)
@@ -107,6 +107,14 @@ on:
           где из подмодуля публикуется только часть. Пусто — встроенный архив коммита и всех подмодулей целиком
         type: string
         default: ''
+      private-submodules:
+        description: >-
+          Получить подмодули (с вложенными) отдельным шагом: репозитории организации этого репозитория из
+          .gitmodules (URL https://github.com/<организация>/…) — токеном GitHub App из RELEASE_APP_ID и
+          RELEASE_APP_PRIVATE_KEY с правом contents:read только на эти репозитории (App должен быть установлен
+          на них), сторонние — анонимно. Для приватных подмодулей, которые токен прогона не читает
+        type: boolean
+        default: false
     secrets:
       ANDROID_KEYSTORE_BASE64:
         description: Keystore приложения в base64
@@ -140,12 +148,6 @@ on:
         required: false
       RELEASE_TOKEN:
         description: Токен с правом contents:write в release-repository (если нет GitHub App)
-        required: false
-      SUBMODULES_SSH_KEY:
-        description: >-
-          Приватный SSH deploy key (только чтение) приватного подмодуля из организации этого репозитория. Задан —
-          подмодули (с вложенными) получаются отдельным шагом, URL https://github.com/<организация>/… — по этому
-          ключу через SSH, остальные — анонимно по HTTPS. Один ключ — один приватный репозиторий
         required: false
     outputs:
       version-name:
@@ -202,30 +204,53 @@ jobs:
         with:
           persist-credentials: false
           # Архиву исходников нужны подмодули ровно тех коммитов, что записаны в коммите выпуска.
-          # С SUBMODULES_SSH_KEY подмодули получает следующий шаг: токену прогона закрыт приватный подмодуль.
-          submodules: ${{ inputs.source-archive && secrets.SUBMODULES_SSH_KEY == '' && 'recursive' || 'false' }}
+          # С private-submodules подмодули получают шаги ниже: приватный подмодуль токену прогона закрыт.
+          submodules: ${{ inputs.source-archive && !inputs.private-submodules && 'recursive' || 'false' }}
 
-      - name: Получить подмодули (SUBMODULES_SSH_KEY)
+      - name: Приватные подмодули организации (private-submodules)
+        id: private
+        if: inputs.private-submodules
         env:
-          SUBMODULES_SSH_KEY: ${{ secrets.SUBMODULES_SSH_KEY }}
+          HAS_APP: ${{ secrets.RELEASE_APP_ID != '' && secrets.RELEASE_APP_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
-          if [[ -z "$SUBMODULES_SSH_KEY" ]]; then
-            echo "SUBMODULES_SSH_KEY не задан — подмодули, если нужны, получил checkout."
-            exit 0
-          fi
-          key="$RUNNER_TEMP/submodules.key"
-          hosts="$RUNNER_TEMP/github-known-hosts"
-          trap 'rm -f "$key"' EXIT
-          (umask 077 && printf '%s\n' "$SUBMODULES_SSH_KEY" > "$key")
-          # Ключ хоста github.com — опубликованный GitHub (api.github.com/meta), а не ssh-keyscan прогона.
-          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts"
-          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$hosts -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519"
-          # Только репозитории своей организации — через SSH этим ключом (-c действует и на вложенные подмодули,
-          # в .git/config не пишется); сторонние публичные подмодули — анонимно по HTTPS.
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "${HAS_APP:-true}" == true ]] || fail "private-submodules: true, а секретов RELEASE_APP_ID и RELEASE_APP_PRIVATE_KEY нет — токен на подмодули выпустить нечем."
+          [[ -f .gitmodules ]] || fail "private-submodules: true, а .gitmodules нет."
           prefix="https://github.com/$GITHUB_REPOSITORY_OWNER/"
-          git -c "url.git@github.com:$GITHUB_REPOSITORY_OWNER/.insteadOf=$prefix" \
-            submodule update --init --recursive --depth=1
+          repos="$(git config -f .gitmodules --get-regexp '^submodule\..*\.url$' | awk '{print $2}' \
+            | awk -v p="$prefix" 'index($0, p) == 1 { r = substr($0, length(p) + 1); sub(/\.git$/, "", r); sub(/\/$/, "", r); print r }' \
+            | sort -u | paste -sd, -)"
+          [[ -n "$repos" ]] || fail "private-submodules: true, а в .gitmodules нет подмодулей с адресом $prefix…"
+          [[ "$repos" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]] || fail "Странные имена подмодулей организации: $repos"
+          echo "Подмодули организации: $repos"
+          echo "repositories=$repos" >> "$GITHUB_OUTPUT"
+
+      - name: Токен GitHub App на чтение приватных подмодулей
+        id: submodules-token
+        if: inputs.private-submodules
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.private.outputs.repositories }}
+          permission-contents: read
+
+      - name: Получить подмодули (private-submodules)
+        if: inputs.private-submodules
+        env:
+          TOKEN: ${{ steps.submodules-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          # Заголовок с токеном — только для адресов своей организации и только через окружение: в .git/config
+          # и в аргументы команд он не попадает, а вложенные подмодули наследуют его вместе с окружением.
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/$GITHUB_REPOSITORY_OWNER/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          git submodule update --init --recursive --depth=1
           git submodule status --recursive
 
       - name: Проверить параметры и версию
