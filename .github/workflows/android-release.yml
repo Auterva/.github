@@ -731,7 +731,15 @@ jobs:
           if gh release view "v$VERSION_NAME" --repo "$RELEASE_REPOSITORY" >/dev/null 2>&1; then
             fail "Релиз v$VERSION_NAME уже есть в $RELEASE_REPOSITORY; перезапись запрещена — выпустите новую версию."
           fi
-          latest="$(gh api "repos/$RELEASE_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          # При ошибке gh печатает тело ответа в stdout ({"message":"Not Found",…}), поэтому stdout берём только при
+          # коде 0. 404 — релизов ещё нет; другая ошибка (сеть, права, 5xx) — стоп: иначе рост versionCode не проверен.
+          latest=""
+          api_err="$RUNNER_TEMP/latest-release.err"
+          if latest_out="$(gh api "repos/$RELEASE_REPOSITORY/releases/latest" --jq .tag_name 2>"$api_err")"; then
+            latest="$latest_out"
+          elif ! grep -q 'HTTP 404' "$api_err"; then
+            fail "Не удалось узнать последний релиз $RELEASE_REPOSITORY: $(tr '\n' ' ' <"$api_err")"
+          fi
           if [[ -n "$latest" ]]; then
             mkdir -p "$RUNNER_TEMP/latest"
             if gh release download "$latest" --repo "$RELEASE_REPOSITORY" --pattern "$APP_NAME-site-update.json" --dir "$RUNNER_TEMP/latest" 2>/dev/null; then
