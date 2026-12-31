@@ -34,5 +34,6 @@ jobs:
       # latest-asset: true                  # <app>-latest.apk — ссылка releases/latest/download/<app>-latest.apk
       # source-archive: true                # архив исходников версии с подмодулями (GPL-форки)
       # source-archive-script: scripts/source-archive.sh   # архив строит скрипт приложения (часть подмодуля)
+      # channel-apks: true                  # варианты <app>-X.Y.Z-<канал>.apk из ANDROID_OUTPUT_DIR/channels/
       # private-submodules: true            # приватные подмодули организации — токеном GitHub App на чтение
     secrets: inherit
