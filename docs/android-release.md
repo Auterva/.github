@@ -63,9 +63,10 @@
 | `source-archive` | `false` | архив исходников версии `<repo>-X.Y.Z-source.tar.gz` вместе с подмодулями — для GPL-форков (ниже) |
 | `source-archive-script` | пусто | скрипт приложения строит этот архив вместо встроенного (ниже) |
 | `private-submodules` | `false` | подмодули своей организации — токеном GitHub App на чтение (ниже, «Приватный подмодуль») |
+| `channel-apks` | `false` | варианты APK по каналам продвижения `<app>-X.Y.Z-<канал>.apk` из `ANDROID_OUTPUT_DIR/channels/` (ниже, «Варианты по каналам») |
 
 Выходы: `version-name`, `version-code`, `apk-name`, `apk-sha256`, `cert-sha256`, `upload-cert-sha256` (пусто без ключа загрузки),
-`artifact-name`, `release-url`, `source-archive-name` (пусто без `source-archive`).
+`artifact-name`, `release-url`, `source-archive-name` (пусто без `source-archive`), `channel-apk-count` (0 без `channel-apks`).
 
 ### Ссылка «последняя версия» (`latest-asset`)
 
@@ -79,7 +80,27 @@ https://github.com/Auterva/<app>-releases/releases/latest/download/<app>-latest.
 
 Она ведёт на последний релиз, помеченный «Latest»: черновики и pre-release (`X.Y.Z-pre`) её не меняют.
 Ссылка добавляется в заметки к выпуску. `<app>-site-update.json` по-прежнему называет версионный файл.
-В релизе теперь два APK — в Obtainium задать фильтр APK `^<app>-\d` (или исключить `-latest`).
+В релизе теперь два APK — в Obtainium задать фильтр APK `^<app>-\d` (или исключить `-latest`); с `channel-apks` —
+`^<app>-\d+\.\d+\.\d+\.apk$`.
+
+### Варианты по каналам (`channel-apks`)
+
+Чтобы сайт знал, откуда пришла установка (Dostato, DST-34: `/download?src=<канал>`), сборочный скрипт делает из
+одного подписанного APK варианты по каналам продвижения: копия того же APK + файл с именем канала в `assets/`,
+`zipalign`, подпись тем же ключом. Они кладутся в `ANDROID_OUTPUT_DIR/channels/` под именами `<app>-X.Y.Z-<канал>.apk`
+(канал — строчные латинские буквы, цифры и дефис, с буквы, до 32 знаков). С `channel-apks: true` workflow у каждого
+варианта проверяет то же, что у основного APK — подпись v2/v3, один подписант, сертификат `cert-sha256`, пакет,
+`versionCode`, `versionName`, не debuggable, — и сверх того содержимое: все файлы основного APK на месте и не изменены
+(CRC-32 и размер), добавлены только файлы в `assets/`; файлы подписи `META-INF` не сравниваются. Любое расхождение,
+другое имя, посторонний файл или подкаталог в `channels/`, пустой или отсутствующий `channels/` — отказ до публикации.
+
+Варианты идут в выпуск и в артефакт прогона (в том числе при `publish: false`) тем же именем, **без каталога**: файлы
+релиза GitHub плоские, а сайт ищет в `SHA256SUMS.txt` строку `<сумма>  <app>-X.Y.Z-<канал>.apk` и сверяет её с
+`digest` файла. У каждого — своя строка в `SHA256SUMS.txt`, подпись Sigstore и attestation; в заметках к выпуску —
+список каналов. `<app>-site-update.json` по-прежнему называет основной `<app>-X.Y.Z.apk`. Без входа варианты из
+`channels/` в выпуск не попадают, workflow предупреждает об этом.
+
+В релизе несколько APK — в Obtainium фильтр APK `^<app>-\d+\.\d+\.\d+\.apk$` (только основной файл версии).
 
 ### Архив исходников (`source-archive`)
 
@@ -139,7 +160,8 @@ Workflow запускает `bash <build-script>` из `working-directory` с п
 | `ANDROID_OUTPUT_DIR` | куда положить результат |
 
 Результат: **ровно один** подписанный `.apk` (раздача с сайта, канал `site`) и не больше одного `.aab` (Google Play)
-в `ANDROID_OUTPUT_DIR`. Пример — [`tests/fixtures/android-hello`](../tests/fixtures/android-hello).
+в `ANDROID_OUTPUT_DIR`; с `channel-apks` — ещё варианты по каналам в `ANDROID_OUTPUT_DIR/channels/` (выше). Пример —
+[`tests/fixtures/android-hello`](../tests/fixtures/android-hello) (кладёт и варианты `website`, `habr`).
 AAB скрипт подписывает тем же ключом приложения, что и APK; ключ загрузки Google Play скрипту не передаётся —
 если он задан, AAB после сборки переподписывает сам workflow, поэтому скрипт менять не нужно.
 
@@ -156,6 +178,8 @@ AAB скрипт подписывает тем же ключом приложе�
   и совпадает с `upload-cert-sha256`; секреты ключа загрузки без входа не мешают — предупреждение, AAB подписан ключом приложения;
 - APK подписан схемой v2/v3, один подписант, тот же сертификат; пакет, `versionCode`, `versionName` совпадают; не debuggable;
 - AAB подписан ровно одним сертификатом: ключа загрузки, если задан `upload-cert-sha256`, иначе ключа приложения;
+- с `channel-apks` — у каждого варианта имя `<app>-X.Y.Z-<канал>.apk`, те же проверки, что у APK, все файлы основного APK
+  без изменений и новые файлы только в `assets/`;
 - с `source-archive` — все подмодули получены и стоят на коммитах, записанных в коммите выпуска; с
   `source-archive-script` — имя, префикс и отсутствие `.git` в архиве скрипта;
 - релиз с этим тегом ещё не существует (перезапись запрещена).
@@ -167,6 +191,7 @@ AAB скрипт подписывает тем же ключом приложе�
   `applicationId`, `channel: "site"`, `versionCode`, `versionName`, `apkAssetName`, `sha256`;
 - `<app>-latest.apk` — с `latest-asset`;
 - `<repo>-X.Y.Z-source.tar.gz` — с `source-archive`;
+- `<app>-X.Y.Z-<канал>.apk` — с `channel-apks`;
 - `SHA256SUMS.txt`;
 - `*.sigstore.json` — подпись Sigstore (keyless, сертификат выдан на этот workflow) для каждого файла;
 - в публичных репозиториях — ещё attestation GitHub (`gh attestation verify`).
@@ -195,8 +220,8 @@ cosign verify-blob --bundle dostato-1.0.0.apk.sigstore.json \
 
 ### Obtainium
 
-Добавить источник `https://github.com/Auterva/<app>-releases`. Без `latest-asset` в релизе один APK, фильтр не нужен;
-с `latest-asset` — фильтр APK `^<app>-\d`. Подпись обновления сверяет с установленной версией сам Android при установке.
+Добавить источник `https://github.com/Auterva/<app>-releases`. Без `latest-asset` и `channel-apks` в релизе один APK,
+фильтр не нужен; с `latest-asset` — фильтр APK `^<app>-\d`; с `channel-apks` — `^<app>-\d+\.\d+\.\d+\.apk$`. Подпись обновления сверяет с установленной версией сам Android при установке.
 
 ## Ключи подписи
 
@@ -246,18 +271,23 @@ Play, ключ приложения — нет; утечка ключа загр
 ## Самопроверка
 
 [`selftest-android.yml`](../.github/workflows/selftest-android.yml) на каждое изменение workflow собирает тестовое приложение
-с одноразовым ключом (alias `hello-release-key` секретом, как у приложений) и с `latest-asset` и `source-archive`,
+с одноразовым ключом (alias `hello-release-key` секретом, как у приложений) и с `latest-asset`, `source-archive` и `channel-apks`,
 сверяет выходы workflow — версию, имя APK, имя артефакта и архива исходников, — публикует черновик релиза, проверяет
 суммы, подпись APK, метаданные, Sigstore и attestation, что `hello-latest.apk` побайтно равен версионному APK, а архив
-исходников — из коммита прогона, под одним префиксом и без `.git`; проверяет файлы и ссылку в черновике, затем удаляет
+исходников — из коммита прогона, под одним префиксом и без `.git`, у вариантов `website` и `habr` — строки в `SHA256SUMS.txt`
+без каталога, тот же сертификат, пакет и версия, метка канала, Sigstore и attestation; проверяет файлы и ссылку в черновике, затем удаляет
 его. Второй вызов — с одноразовым ключом загрузки и входом `upload-cert-sha256` (только артефакты прогона): APK должен
-быть подписан ключом приложения, AAB — ровно одним сертификатом, ключом загрузки. Отдельная задача прогоняет
+быть подписан ключом приложения, AAB — ровно одним сертификатом, ключом загрузки; без `channel-apks` вариантов из
+`channels/` в файлах нет. Отдельная задача прогоняет
 `tests/alias-guard-test.sh` (проверки до сборки: alias, режим ключа загрузки), `tests/upload-resign-test.sh`
 (переподпись синтетического AAB) и `tests/source-archive-test.sh` (шаг архива на временных репозиториях с вложенными
 подмодулями: состав, повторяемость, незакоммиченное, ошибки, подмодули `a/b` и `a_b` в одном репозитории;
 `source-archive-script` — архив с частью подмодуля и отказы: скрипт упал, не то имя, файл вне префикса, `.git`, путь
 с `..`, нет скрипта, подмодуль не получен) и `tests/latest-release-test.sh` (последний релиз с заглушкой `gh`:
-первый выпуск без предупреждения, рост `versionCode`, сбой API) — их же можно запустить локально, нужны JDK, zip и unzip. Тот же
+первый выпуск без предупреждения, рост `versionCode`, сбой API) и `tests/channel-apks-test.sh` (варианты по каналам на настоящих
+APK, собранных `aapt2` и подписанных одноразовыми ключами: годные, без входа, и отказы — имя, другой ключ, без подписи, только v1,
+пакет, версия, debuggable, изменённый файл, файл вне `assets/`, посторонний файл; нужен Android SDK с `build-tools` и `platforms`)
+— их же можно запустить локально, нужны JDK, zip и unzip. Тот же
 тест проверяет выбор репозиториев организации для `private-submodules`; получение подмодулей с токеном App
 проверяет прогон приложения (FamVPN, FVP-49).
 

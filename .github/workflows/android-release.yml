@@ -19,7 +19,8 @@
 # проверяет подпись, пакет и версию готового APK/AAB, считает SHA-256, пишет <app>-site-update.json,
 # подписывает файлы Sigstore (и attestation GitHub в публичных репозиториях), публикует GitHub Release.
 # По параметрам добавляет копию APK под постоянным именем <app>-latest.apk (latest-asset) и архив исходников
-# версии вместе с подмодулями (source-archive, для GPL-форков; source-archive-script — архив строит скрипт приложения).
+# версии вместе с подмодулями (source-archive, для GPL-форков; source-archive-script — архив строит скрипт приложения)
+# и варианты APK по каналам продвижения <app>-X.Y.Z-<канал>.apk из ANDROID_OUTPUT_DIR/channels/ (channel-apks).
 # Приватные подмодули своей организации (private-submodules) — токеном GitHub App только на чтение.
 # Договор со сборочным скриптом и проверка пользователем — docs/android-release.md.
 
@@ -107,6 +108,15 @@ on:
           где из подмодуля публикуется только часть. Пусто — встроенный архив коммита и всех подмодулей целиком
         type: string
         default: ''
+      channel-apks:
+        description: >-
+          Опубликовать варианты APK по каналам продвижения: сборочный скрипт кладёт их в ANDROID_OUTPUT_DIR/channels/
+          под именами <app>-X.Y.Z-<канал>.apk (канал — строчные латинские буквы, цифры, дефис). Каждый проверяется как
+          основной APK (подпись v2/v3, один подписант, cert-sha256, пакет, версия, не debuggable), содержит все файлы
+          основного APK без изменений и добавляет файлы только в assets/. В выпуск — тем же именем, со строкой в
+          SHA256SUMS.txt, подписью Sigstore и attestation; <app>-site-update.json по-прежнему называет основной APK
+        type: boolean
+        default: false
       private-submodules:
         description: >-
           Получить подмодули (с вложенными) отдельным шагом: репозитории организации этого репозитория из
@@ -174,6 +184,9 @@ on:
       source-archive-name:
         description: Имя архива исходников; пусто, если source-archive выключен
         value: ${{ jobs.build.outputs.source-archive-name }}
+      channel-apk-count:
+        description: Сколько вариантов APK по каналам в выпуске (0 без channel-apks)
+        value: ${{ jobs.build.outputs.channel-apk-count }}
       release-url:
         description: Ссылка на опубликованный релиз
         value: ${{ jobs.publish.outputs.release-url }}
@@ -198,6 +211,7 @@ jobs:
       upload-cert-sha256: ${{ steps.version.outputs.upload-cert-sha256 }}
       artifact-name: ${{ steps.dist.outputs.artifact-name }}
       source-archive-name: ${{ steps.source.outputs.name }}
+      channel-apk-count: ${{ steps.dist.outputs.channel-apk-count }}
     steps:
       - name: Получить код
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -529,6 +543,7 @@ jobs:
           UPLOAD_CERT: ${{ steps.version.outputs.upload-cert-sha256 }}
           LATEST_ASSET: ${{ inputs.latest-asset }}
           SOURCE_ARCHIVE: ${{ steps.source.outputs.file }}
+          CHANNEL_APKS: ${{ inputs.channel-apks }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -544,28 +559,74 @@ jobs:
           [[ -x "$build_tools/apksigner" ]] || fail "apksigner не найден в $ANDROID_HOME/build-tools."
           expected_hex="$(tr -d ':' <<<"$EXPECTED_CERT" | tr '[:upper:]' '[:lower:]')"
 
-          # APK: подпись v2/v3, один подписант, нужный сертификат.
-          apk="${apks[0]}"
-          signer="$("$build_tools/apksigner" verify --verbose --print-certs "$apk")" || fail "apksigner: подпись APK не прошла проверку."
-          grep -Eq 'Verified using v(2|3|3\.1) scheme .*: true' <<<"$signer" || fail "APK не подписан схемой v2/v3."
-          grep -q 'Number of signers: 1' <<<"$signer" || fail "У APK должен быть ровно один подписант."
-          # Формат строки зависит от версии apksigner: «Signer #1 certificate …», «V2 Signer: certificate …» или «Signer (minSdkVersion=…) certificate …».
-          mapfile -t apk_certs < <(grep -E 'Signer.*certificate SHA-256 digest:' <<<"$signer" | awk '{print $NF}' | sort -u)
-          (( ${#apk_certs[@]} == 1 )) || { echo "$signer"; fail "Ожидался один сертификат подписи APK, найдено ${#apk_certs[@]}."; }
-          [[ "${apk_certs[0]}" == "$expected_hex" ]] || fail "APK подписан сертификатом ${apk_certs[0]}, ожидался $expected_hex."
+          # APK: подпись v2/v3, один подписант, нужный сертификат; пакет, версия, не отладочный.
+          # Та же проверка — у основного APK и у каждого варианта по каналу (channel-apks).
+          check_apk() { # файл что
+            local file="$1" what="$2" signer certs badging package_line
+            signer="$("$build_tools/apksigner" verify --verbose --print-certs "$file")" || fail "apksigner: подпись $what не прошла проверку."
+            grep -Eq 'Verified using v(2|3|3\.1) scheme .*: true' <<<"$signer" || fail "$what не подписан схемой v2/v3."
+            grep -q 'Number of signers: 1' <<<"$signer" || fail "У $what должен быть ровно один подписант."
+            # Формат строки зависит от версии apksigner: «Signer #1 certificate …», «V2 Signer: certificate …» или «Signer (minSdkVersion=…) certificate …».
+            mapfile -t certs < <(grep -E 'Signer.*certificate SHA-256 digest:' <<<"$signer" | awk '{print $NF}' | sort -u)
+            (( ${#certs[@]} == 1 )) || { echo "$signer"; fail "Ожидался один сертификат подписи $what, найдено ${#certs[@]}."; }
+            [[ "${certs[0]}" == "$expected_hex" ]] || fail "$what подписан сертификатом ${certs[0]}, ожидался $expected_hex."
 
-          # APK: пакет, версия, не отладочный.
-          badging="$("$build_tools/aapt2" dump badging "$apk")"
-          package_line="$(head -1 <<<"$badging")"
-          [[ "$package_line" == *"name='$APPLICATION_ID'"* ]] || fail "applicationId в APK не $APPLICATION_ID: $package_line"
-          [[ "$package_line" == *"versionCode='$VERSION_CODE'"* ]] || fail "versionCode в APK не $VERSION_CODE: $package_line"
-          [[ "$package_line" == *"versionName='$VERSION_NAME'"* ]] || fail "versionName в APK не $VERSION_NAME: $package_line"
-          if grep -q '^application-debuggable' <<<"$badging"; then fail "APK собран как отладочный (debuggable)."; fi
+            badging="$("$build_tools/aapt2" dump badging "$file")"
+            package_line="$(head -1 <<<"$badging")"
+            [[ "$package_line" == *"name='$APPLICATION_ID'"* ]] || fail "applicationId в $what не $APPLICATION_ID: $package_line"
+            [[ "$package_line" == *"versionCode='$VERSION_CODE'"* ]] || fail "versionCode в $what не $VERSION_CODE: $package_line"
+            [[ "$package_line" == *"versionName='$VERSION_NAME'"* ]] || fail "versionName в $what не $VERSION_NAME: $package_line"
+            if grep -q '^application-debuggable' <<<"$badging"; then fail "$what собран как отладочный (debuggable)."; fi
+          }
+
+          apk="${apks[0]}"
+          check_apk "$apk" APK
 
           dist="$RUNNER_TEMP/dist"
           rm -rf "$dist" && mkdir -p "$dist"
           apk_name="$APP_NAME-$VERSION_NAME.apk"
           cp "$apk" "$dist/$apk_name"
+
+          # Варианты по каналам (channel-apks): <app>-X.Y.Z-<канал>.apk в ANDROID_OUTPUT_DIR/channels/ — тот же APK
+          # с меткой канала. Кроме полей подписи и версии сверяется содержимое: все файлы основного APK на месте и
+          # не изменены (CRC-32 и размер), добавлены только файлы в assets/; подпись APK (META-INF) не сравнивается.
+          channels_dir="$out/channels"
+          channel_apks=()
+          [[ ! -d "$channels_dir" ]] || channel_apks=("$channels_dir"/*.apk)
+          channel_count=0
+          if [[ "$CHANNEL_APKS" == true ]]; then
+            [[ -d "$channels_dir" ]] || fail "channel-apks: true, а каталога ANDROID_OUTPUT_DIR/channels/ нет."
+            (( ${#channel_apks[@]} > 0 )) || fail "channel-apks: true, а в ANDROID_OUTPUT_DIR/channels/ нет ни одного .apk."
+            other="$(find "$channels_dir" -mindepth 1 \( -type d -o ! -name '*.apk' \) -printf '%P ')"
+            [[ -z "$other" ]] || fail "В ANDROID_OUTPUT_DIR/channels/ кроме .apk есть: $other— туда кладутся только варианты <app>-X.Y.Z-<канал>.apk."
+            prefix="$APP_NAME-$VERSION_NAME-"
+            for variant in "${channel_apks[@]}"; do
+              name="${variant##*/}"
+              channel="${name#"$prefix"}"
+              channel="${channel%.apk}"
+              [[ "$name" == "$prefix$channel.apk" && "$channel" =~ ^[a-z][a-z0-9-]{0,31}$ ]] \
+                || fail "Вариант channels/$name: имя должно быть $prefix<канал>.apk, канал — строчные латинские буквы, цифры и дефис, с буквы, до 32 знаков."
+              check_apk "$variant" "вариант $name"
+              python3 -I - "$apk" "$variant" <<'PY' || fail "Вариант $name — не тот же APK с меткой канала (выше — что не так)."
+          import re, sys, zipfile
+          signature = re.compile(r"^META-INF/([^/]+\.(SF|RSA|DSA|EC)|SIG-[^/]+|MANIFEST\.MF)$")
+          def entries(path):
+              with zipfile.ZipFile(path) as z:
+                  return {i.filename: (i.CRC, i.file_size) for i in z.infolist() if not signature.match(i.filename)}
+          base, variant = entries(sys.argv[1]), entries(sys.argv[2])
+          changed = sorted(n for n in base if variant.get(n) != base[n])
+          added = sorted(n for n in variant if n not in base and not n.startswith("assets/"))
+          for n in changed[:5]: print(f"::error::{'изменён' if n in variant else 'нет'} файл {n} основного APK")
+          for n in added[:5]: print(f"::error::добавлен файл вне assets/: {n}")
+          sys.exit(1 if changed or added else 0)
+          PY
+              cp "$variant" "$dist/$name"
+              channel_count=$((channel_count + 1))
+              echo "Вариант $name: подпись, пакет и версия совпали, отличается только assets/."
+            done
+          elif (( ${#channel_apks[@]} > 0 )); then
+            echo "::warning::В ANDROID_OUTPUT_DIR/channels/ ${#channel_apks[@]} вариант(ов) APK, а вход channel-apks не включён — в выпуск они не попадут."
+          fi
 
           # AAB (для Google Play): подписан ключом загрузки, если задан upload-cert-sha256, иначе — ключом приложения.
           if (( ${#aabs[@]} == 1 )); then
@@ -614,6 +675,7 @@ jobs:
             echo "apk-name=$apk_name"
             echo "apk-sha256=$apk_sha256"
             echo "artifact-name=$APP_NAME-$VERSION_NAME-android"
+            echo "channel-apk-count=$channel_count"
           } >> "$GITHUB_OUTPUT"
 
       - name: Установить cosign
@@ -765,6 +827,7 @@ jobs:
           APP_NAME: ${{ inputs.app-name }}
           LATEST_ASSET: ${{ inputs.latest-asset }}
           SOURCE_NAME: ${{ needs.build.outputs.source-archive-name }}
+          CHANNEL_COUNT: ${{ needs.build.outputs.channel-apk-count }}
         run: |
           set -euo pipefail
           notes="$RUNNER_TEMP/notes.md"
@@ -780,6 +843,18 @@ jobs:
           fi
           if [[ -n "$SOURCE_NAME" ]]; then
             extra+=$'\n'"- Исходники этой версии / Source code of this version: \`$SOURCE_NAME\`"
+          fi
+          if (( ${CHANNEL_COUNT:-0} > 0 )); then
+            # Имена каналов — из файлов выпуска (шаг сборки их проверил).
+            channels=()
+            for file in dist/"$APP_NAME-$VERSION_NAME-"*.apk; do
+              channel="${file##*/}"
+              channel="${channel#"$APP_NAME-$VERSION_NAME-"}"
+              channels+=("${channel%.apk}")
+            done
+            (( ${#channels[@]} == CHANNEL_COUNT )) || { echo "::error::Вариантов по каналам в файлах выпуска ${#channels[@]}, а сборка проверила $CHANNEL_COUNT."; exit 1; }
+            list="$(IFS=,; echo "${channels[*]}")"
+            extra+=$'\n'"- Варианты по каналам / Channel builds ($CHANNEL_COUNT): \`$APP_NAME-$VERSION_NAME-<канал>.apk\`, каналы / channels ${list//,/, }; тот же APK с меткой канала, тот же сертификат / the same APK with a channel tag, same certificate"
           fi
           cat >> "$notes" <<EOF
 
