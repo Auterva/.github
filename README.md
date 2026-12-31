@@ -1,3 +1,5 @@
+<img src=".github/icon.png" width="96" height="96" alt="Auterva">
+
 # Auterva/.github
 
 Общие файлы организации Auterva на GitHub.

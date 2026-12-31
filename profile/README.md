@@ -1,3 +1,5 @@
+<img src="https://raw.githubusercontent.com/Auterva/.github/main/.github/icon.png" width="96" height="96" alt="Auterva">
+
 ## Auterva
 
 Small, focused apps for everyday life.
