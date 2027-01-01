@@ -5,6 +5,8 @@
 # - с ключом загрузки Google Play (PLG-61): второй одноразовый ключ, вход upload-cert-sha256 → APK ключом приложения,
 #   AAB — ключом загрузки; без channel-apks — варианты из channels/ в файлы не попадают (поведение прежнее);
 #   только артефакты прогона, без релиза.
+# Вне pull request первый режим ещё загружает сборку в Firebase App Distribution (PLG-297) без рассылки; ручной запуск
+# с app-distribution-groups: owner разошлёт её владельцу.
 name: Selftest android-release
 
 on:
@@ -19,6 +21,7 @@ on:
       - tests/source-archive-test.sh
       - tests/latest-release-test.sh
       - tests/channel-apks-test.sh
+      - tests/app-distribution-test.sh
   pull_request:
     paths:
       - .github/workflows/android-release.yml
@@ -29,7 +32,15 @@ on:
       - tests/source-archive-test.sh
       - tests/latest-release-test.sh
       - tests/channel-apks-test.sh
+      - tests/app-distribution-test.sh
   workflow_dispatch:
+    inputs:
+      app-distribution-groups:
+        description: >-
+          Разослать сборку самопроверки группам Firebase App Distribution (через запятую, owner — телефон
+          владельца); пусто — только загрузить, без приглашений
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -59,6 +70,8 @@ jobs:
         run: bash tests/latest-release-test.sh .github/workflows/android-release.yml
       - name: варианты APK по каналам — проверки и отказы на настоящих APK (PLG-265)
         run: bash tests/channel-apks-test.sh .github/workflows/android-release.yml
+      - name: загрузка в Firebase App Distribution — параметры, запросы API и отказы (PLG-297)
+        run: bash tests/app-distribution-test.sh .github/workflows/android-release.yml
 
   keygen:
     name: Одноразовый ключ подписи
@@ -124,6 +137,11 @@ jobs:
       latest-asset: true
       source-archive: true
       channel-apks: true
+      # App Distribution (PLG-297): вне pull request сборка загружается в Firebase (приложение com.auterva.hello
+      # проекта auterva-test-builds) — проверка входа без ключа и API; разослать — только ручным запуском с группой.
+      firebase-app-id: ${{ github.event_name != 'pull_request' && '1:918538791425:android:8e27ba47aaf830e3b6ee00' || '' }}
+      firebase-groups: ${{ inputs.app-distribution-groups || '' }}
+      firebase-release-notes: 'Самопроверка шаблона выпуска Auterva/.github (${{ github.event_name }}, ${{ github.ref_name }})'
     secrets:
       ANDROID_KEYSTORE_BASE64: ${{ needs.keygen.outputs.keystore }}
       ANDROID_KEYSTORE_PASSWORD: ${{ needs.keygen.outputs.password }}
@@ -170,6 +188,7 @@ jobs:
       EXPECTED_CERT: ${{ needs.keygen.outputs.cert-sha256 }}
       EXPECTED_UPLOAD_CERT: ${{ needs.keygen.outputs.upload-cert-sha256 }}
       CHANNEL_COUNT: ${{ needs.release-upload.outputs.channel-apk-count }}
+      FIREBASE_URL: ${{ needs.release-upload.outputs.firebase-release-url }}
     steps:
       - name: Выходы общего workflow
         run: |
@@ -180,6 +199,7 @@ jobs:
           [[ "$CERT" == "$EXPECTED_CERT" ]] || fail "cert-sha256 «$CERT» не совпал с ключом приложения."
           [[ "$UPLOAD_CERT" == "$EXPECTED_UPLOAD_CERT" ]] || fail "upload-cert-sha256 «$UPLOAD_CERT» не совпал с ключом загрузки."
           [[ "$CHANNEL_COUNT" == 0 ]] || fail "channel-apk-count «$CHANNEL_COUNT» без входа channel-apks — ожидалось 0."
+          [[ -z "$FIREBASE_URL" ]] || fail "firebase-release-url «$FIREBASE_URL» без входа firebase-app-id — ожидалось пусто."
 
       - name: Скачать файлы сборки
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -229,6 +249,9 @@ jobs:
       SOURCE: ${{ needs.release.outputs.source-archive-name }}
       CHANNEL_COUNT: ${{ needs.release.outputs.channel-apk-count }}
       CHANNELS: website habr
+      FIREBASE_URL: ${{ needs.release.outputs.firebase-release-url }}
+      FIREBASE_TESTING_URL: ${{ needs.release.outputs.firebase-testing-url }}
+      EVENT: ${{ github.event_name }}
       EXPECTED_VERSION: 0.1.${{ github.run_number }}
       EXPECTED_CERT: ${{ needs.keygen.outputs.cert-sha256 }}
     steps:
@@ -246,6 +269,13 @@ jobs:
           [[ -z "$UPLOAD_CERT" ]] || fail "upload-cert-sha256 «$UPLOAD_CERT» без входа upload-cert-sha256 — ожидалось пусто."
           [[ "$SOURCE" == "github-$EXPECTED_VERSION-source.tar.gz" ]] || fail "source-archive-name «$SOURCE», ожидалось github-$EXPECTED_VERSION-source.tar.gz."
           [[ "$CHANNEL_COUNT" == 2 ]] || fail "channel-apk-count «$CHANNEL_COUNT», ожидалось 2 (website, habr)."
+          if [[ "$EVENT" == pull_request ]]; then
+            [[ -z "$FIREBASE_URL$FIREBASE_TESTING_URL" ]] || fail "В pull request App Distribution выключен, а выходы firebase-* не пусты."
+          else
+            [[ "$FIREBASE_URL" == https://console.firebase.google.com/* ]] || fail "firebase-release-url «$FIREBASE_URL» — сборки в консоли Firebase нет."
+            [[ "$FIREBASE_TESTING_URL" == https://appdistribution.firebase.google.com/* ]] || fail "firebase-testing-url «$FIREBASE_TESTING_URL» — нет ссылки тестировщика."
+            echo "App Distribution: $FIREBASE_URL"
+          fi
           echo "Выходы на месте: $ARTIFACT, $APK, $SOURCE, $VERSION_NAME ($VERSION_CODE)"
 
       - name: Скачать файлы выпуска
