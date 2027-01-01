@@ -48,7 +48,7 @@ on:
         type: string
         default: ''
       version-code:
-        description: versionCode; 0 — вычислить как MAJOR*10000 + MINOR*100 + PATCH
+        description: versionCode; 0 — вычислить как MAJOR*1000000 + MINOR*10000 + PATCH*100 + S (S = N у -<метка>.N, 1…98; 99 без суффикса)
         type: number
         default: 0
       cert-sha256:
@@ -338,10 +338,21 @@ jobs:
 
           version_code="$INPUT_VERSION_CODE"
           if [[ "$version_code" == 0 ]]; then
+            # MAJOR*1000000 + MINOR*10000 + PATCH*100 + S: S = N у кандидата -<метка>.N (1…98), 99 у выпуска
+            # без суффикса — кандидат и выпуск одной версии получают разные коды (AUT-27, PLG-304).
             core="${version_name%%-*}"
             IFS=. read -r major minor patch <<<"$core"
-            (( minor < 100 && patch < 100 )) || fail "Не могу вычислить versionCode из $version_name: MINOR и PATCH должны быть меньше 100, задайте version-code явно."
-            version_code=$(( major * 10000 + minor * 100 + patch ))
+            explicit="Не могу вычислить versionCode из $version_name"
+            (( ${#major} <= 4 && major <= 2099 )) || fail "$explicit: MAJOR должен быть не больше 2099, задайте version-code явно."
+            (( ${#minor} <= 2 && ${#patch} <= 2 )) || fail "$explicit: MINOR и PATCH должны быть не больше 99, задайте version-code явно."
+            if [[ "$version_name" == "$core" ]]; then
+              stage=99
+            elif [[ "${version_name#"$core"}" =~ ^-[A-Za-z][0-9A-Za-z]*\.([1-9][0-9]?)$ ]] && (( BASH_REMATCH[1] <= 98 )); then
+              stage="${BASH_REMATCH[1]}"
+            else
+              fail "$explicit: суффикс должен быть -<метка>.N с N от 1 до 98 (например -rc.1), задайте version-code явно."
+            fi
+            version_code=$(( major * 1000000 + minor * 10000 + patch * 100 + stage ))
           fi
           if ! [[ "$version_code" =~ ^[1-9][0-9]{0,9}$ ]] || (( version_code > 2100000000 )); then
             fail "versionCode $version_code вне 1…2100000000."
