@@ -5,6 +5,7 @@
 # для Google Play с отдельным ключом загрузки — ANDROID_UPLOAD_KEYSTORE_BASE64, ANDROID_UPLOAD_KEYSTORE_PASSWORD,
 # ANDROID_UPLOAD_KEY_ALIAS (scripts/new-android-keystore.sh --upload) и вход upload-cert-sha256;
 # приватный подмодуль организации — вход private-submodules и те же RELEASE_APP_* (docs/android-release.md).
+# Тестовая сборка владельцу в Firebase App Distribution — вход firebase-app-id, секретов не нужно.
 name: Android release
 
 on:
@@ -36,4 +37,6 @@ jobs:
       # source-archive-script: scripts/source-archive.sh   # архив строит скрипт приложения (часть подмодуля)
       # channel-apks: true                  # варианты <app>-X.Y.Z-<канал>.apk из ANDROID_OUTPUT_DIR/channels/
       # private-submodules: true            # приватные подмодули организации — токеном GitHub App на чтение
+      # firebase-app-id: "1:918538791425:android:…"   # тестовая сборка владельцу в Firebase App Distribution (@v1.1.0+)
+      # firebase-release-notes: "KEY-1: что смотреть"
     secrets: inherit

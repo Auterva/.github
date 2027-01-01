@@ -22,6 +22,8 @@
 # версии вместе с подмодулями (source-archive, для GPL-форков; source-archive-script — архив строит скрипт приложения)
 # и варианты APK по каналам продвижения <app>-X.Y.Z-<канал>.apk из ANDROID_OUTPUT_DIR/channels/ (channel-apks).
 # Приватные подмодули своей организации (private-submodules) — токеном GitHub App только на чтение.
+# С firebase-app-id проверенный APK уходит в Firebase App Distribution — тестовая сборка на телефоны группы
+# тестировщиков (firebase-groups, по умолчанию owner — владелец), вход без ключа через Workload Identity Federation.
 # Договор со сборочным скриптом и проверка пользователем — docs/android-release.md.
 
 name: Android release (reusable)
@@ -125,6 +127,33 @@ on:
           на них), сторонние — анонимно. Для приватных подмодулей, которые токен прогона не читает
         type: boolean
         default: false
+      firebase-app-id:
+        description: >-
+          Загрузить проверенный APK в Firebase App Distribution — App ID приложения в Firebase
+          (1:<номер проекта>:android:<hex>, консоль Firebase → Project settings → Your apps). Пусто — шаг выключен.
+          Вход без ключа: OIDC-токен прогона → Workload Identity Federation → сервисный аккаунт загрузки
+        type: string
+        default: ''
+      firebase-groups:
+        description: >-
+          Группы тестировщиков App Distribution через запятую (alias группы), которым разослать сборку;
+          пусто — только загрузить, без приглашений. owner — телефон владельца
+        type: string
+        default: owner
+      firebase-release-notes:
+        description: >-
+          Заметка к сборке в App Distribution после строки «<название> X.Y.Z (versionCode)» — ключ задачи и что
+          смотреть, например «DST-60: новый экран оплаты»
+        type: string
+        default: ''
+      firebase-service-account:
+        description: Сервисный аккаунт загрузки в App Distribution (роль Firebase App Distribution Admin)
+        type: string
+        default: github-app-distribution@auterva-test-builds.iam.gserviceaccount.com
+      firebase-workload-identity-provider:
+        description: Провайдер Workload Identity Federation, которому доверяет этот сервисный аккаунт
+        type: string
+        default: projects/918538791425/locations/global/workloadIdentityPools/github/providers/auterva-release
     secrets:
       ANDROID_KEYSTORE_BASE64:
         description: Keystore приложения в base64
@@ -190,6 +219,12 @@ on:
       release-url:
         description: Ссылка на опубликованный релиз
         value: ${{ jobs.publish.outputs.release-url }}
+      firebase-release-url:
+        description: Сборка в консоли Firebase App Distribution; пусто без firebase-app-id
+        value: ${{ jobs.app-distribution.outputs.console-url }}
+      firebase-testing-url:
+        description: Ссылка для тестировщика — открыть сборку в App Tester; пусто без firebase-app-id
+        value: ${{ jobs.app-distribution.outputs.testing-url }}
 
 permissions: {}
 
@@ -900,3 +935,154 @@ jobs:
           url="$(gh release create "v$VERSION_NAME" dist/* "${args[@]}")"
           echo "url=$url" >> "$GITHUB_OUTPUT"
           echo "Релиз: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Тестовая сборка на телефоны тестировщиков (владельца) до Google Play — Firebase App Distribution (PLG-297).
+  # Вход без ключа: OIDC-токен прогона → Workload Identity Federation проекта auterva-test-builds → сервисный аккаунт
+  # загрузки. Провайдер пускает только организацию Auterva и только этот workflow (job_workflow_ref), поэтому ключей
+  # в секретах нет и у приложений не нужно ничего, кроме firebase-app-id.
+  app-distribution:
+    name: Загрузить в Firebase App Distribution
+    if: inputs.firebase-app-id != ''
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+    outputs:
+      console-url: ${{ steps.upload.outputs.console-url }}
+      testing-url: ${{ steps.upload.outputs.testing-url }}
+    steps:
+      - name: Скачать файлы выпуска
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: dist
+
+      - name: Проверить параметры App Distribution
+        id: params
+        env:
+          APP_ID: ${{ inputs.firebase-app-id }}
+          FIREBASE_GROUPS: ${{ inputs.firebase-groups }}
+          APK_NAME: ${{ needs.build.outputs.apk-name }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$APP_ID" =~ ^1:([0-9]+):android:[0-9a-f]+$ ]] \
+            || fail "firebase-app-id «$APP_ID» не похож на App ID Android-приложения Firebase (1:<номер проекта>:android:<hex>)."
+          project_number="${BASH_REMATCH[1]}"
+          groups="$(tr -d '[:space:]' <<<"$FIREBASE_GROUPS")"
+          if [[ -n "$groups" && ! "$groups" =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]]; then
+            fail "firebase-groups «$FIREBASE_GROUPS»: alias групп App Distribution через запятую (строчные латинские буквы, цифры, дефис)."
+          fi
+          (cd dist && sha256sum -c --strict SHA256SUMS.txt >/dev/null) || fail "Суммы файлов не сошлись после передачи между задачами."
+          [[ -f "dist/$APK_NAME" ]] || fail "APK $APK_NAME нет в файлах выпуска."
+          {
+            echo "project-number=$project_number"
+            echo "groups=$groups"
+          } >> "$GITHUB_OUTPUT"
+          echo "App Distribution: приложение $APP_ID, группы: ${groups:-нет (только загрузка)}"
+
+      - name: Вход в Google Cloud без ключа (Workload Identity Federation)
+        id: auth
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ inputs.firebase-workload-identity-provider }}
+          service_account: ${{ inputs.firebase-service-account }}
+          token_format: access_token
+          access_token_lifetime: 1800s
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Загрузить APK в App Distribution
+        id: upload
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+          APP_ID: ${{ inputs.firebase-app-id }}
+          PROJECT_NUMBER: ${{ steps.params.outputs.project-number }}
+          FIREBASE_GROUPS: ${{ steps.params.outputs.groups }}
+          RELEASE_NOTES: ${{ inputs.firebase-release-notes }}
+          APP_TITLE: ${{ inputs.app-title || inputs.app-name }}
+          APK_NAME: ${{ needs.build.outputs.apk-name }}
+          VERSION_NAME: ${{ needs.build.outputs.version-name }}
+          VERSION_CODE: ${{ needs.build.outputs.version-code }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          api=https://firebaseappdistribution.googleapis.com
+          # Токен — только в файле заголовков (curl -H @файл), не в аргументах команд.
+          umask 077
+          headers="$RUNNER_TEMP/app-distribution.headers"
+          printf 'Authorization: Bearer %s\n' "$TOKEN" > "$headers"
+          trap 'rm -f "$headers"' EXIT
+
+          # call МЕТОД АДРЕС [ТЕЛО]: ТЕЛО — JSON или @файл (загрузка APK). Ответ — в RESP; HTTP не 2xx — стоп с ошибкой API.
+          RESP=''
+          call() {
+            local method="$1" url="$2" body="${3:-}" out code
+            local args=(-sS --retry 3 --connect-timeout 20 --max-time 900 -X "$method" -H "@$headers" -w '\n%{http_code}')
+            if [[ "$body" == @* ]]; then
+              args+=(-H 'X-Goog-Upload-Protocol: raw' -H "X-Goog-Upload-File-Name: $APK_NAME" -H 'Content-Type: application/octet-stream' --data-binary "$body")
+            elif [[ -n "$body" ]]; then
+              args+=(-H 'Content-Type: application/json' --data "$body")
+            fi
+            out="$(curl "${args[@]}" "$url")" || fail "App Distribution: $method ${url#"$api"} — сбой сети или curl."
+            code="${out##*$'\n'}"
+            RESP="${out%$'\n'*}"
+            if [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then
+              fail "App Distribution: $method ${url#"$api"} → HTTP $code: $( (jq -r '.error.message // empty' <<<"$RESP" 2>/dev/null || true) | head -c 500)"
+            fi
+          }
+
+          call POST "$api/upload/v1/projects/$PROJECT_NUMBER/apps/$APP_ID/releases:upload" "@dist/$APK_NAME"
+          operation="$(jq -r '.name // empty' <<<"$RESP")"
+          [[ -n "$operation" ]] || fail "App Distribution не вернул операцию загрузки."
+          # Обработка APK на стороне Firebase — обычно секунды; ждём до 5 минут.
+          ready=false
+          for ((i = 0; i < ${POLL_TRIES:-60}; i++)); do
+            call GET "$api/v1/$operation"
+            ready="$(jq -r '.done // false' <<<"$RESP")"
+            [[ "$ready" == true ]] && break
+            sleep "${POLL_SECONDS:-5}"
+          done
+          [[ "$ready" == true ]] || fail "App Distribution не обработал APK за 5 минут (операция $operation)."
+          error="$(jq -r '.error.message // empty' <<<"$RESP")"
+          [[ -z "$error" ]] || fail "App Distribution отклонил APK: $error"
+
+          result="$(jq -r '.response.result // empty' <<<"$RESP")"
+          release="$(jq -c '.response.release // {}' <<<"$RESP")"
+          name="$(jq -r '.name // empty' <<<"$release")"
+          [[ -n "$name" ]] || fail "App Distribution не вернул сборку (result «$result»)."
+          display="$(jq -r '.displayVersion // empty' <<<"$release")"
+          build="$(jq -r '.buildVersion // empty' <<<"$release")"
+          [[ "$display" == "$VERSION_NAME" && "$build" == "$VERSION_CODE" ]] \
+            || fail "В App Distribution сборка $display ($build), а выпускается $VERSION_NAME ($VERSION_CODE)."
+          console="$(jq -r '.firebaseConsoleUri // empty' <<<"$release")"
+          testing="$(jq -r '.testingUri // empty' <<<"$release")"
+          # RELEASE_UNMODIFIED — этот же APK уже загружали: заметку и рассылку всё равно обновляем.
+          echo "Сборка $display ($build): $result"
+
+          notes="$APP_TITLE $VERSION_NAME ($VERSION_CODE)"
+          [[ -z "$RELEASE_NOTES" ]] || notes+=$'\n'"$RELEASE_NOTES"
+          notes+=$'\n'"$GITHUB_REPOSITORY@${GITHUB_SHA:0:7}"
+          call PATCH "$api/v1/$name?updateMask=release_notes.text" "$(jq -nc --arg text "$notes" '{releaseNotes: {text: $text}}')"
+
+          if [[ -n "$FIREBASE_GROUPS" ]]; then
+            call POST "$api/v1/$name:distribute" "$(jq -nc --arg groups "$FIREBASE_GROUPS" '{groupAliases: ($groups | split(","))}')"
+            sent="разослана группам: ${FIREBASE_GROUPS//,/, }"
+          else
+            sent="загружена без рассылки (firebase-groups пуст)"
+          fi
+          echo "Сборка $sent"
+
+          {
+            echo "console-url=$console"
+            echo "testing-url=$testing"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## Firebase App Distribution"
+            echo
+            echo "$APP_TITLE $VERSION_NAME ($VERSION_CODE) $sent."
+            echo
+            echo "- Консоль Firebase: $console"
+            echo "- Тестировщику (App Tester): $testing"
+          } >> "$GITHUB_STEP_SUMMARY"

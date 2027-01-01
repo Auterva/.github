@@ -64,9 +64,68 @@
 | `source-archive-script` | пусто | скрипт приложения строит этот архив вместо встроенного (ниже) |
 | `private-submodules` | `false` | подмодули своей организации — токеном GitHub App на чтение (ниже, «Приватный подмодуль») |
 | `channel-apks` | `false` | варианты APK по каналам продвижения `<app>-X.Y.Z-<канал>.apk` из `ANDROID_OUTPUT_DIR/channels/` (ниже, «Варианты по каналам») |
+| `firebase-app-id` | пусто | App ID приложения в Firebase: задан — проверенный APK уходит в Firebase App Distribution (ниже, «Тестовая сборка на телефон») |
+| `firebase-groups` | `owner` | группы тестировщиков App Distribution через запятую; пусто — только загрузить, без приглашений |
+| `firebase-release-notes` | пусто | заметка к сборке после строки «<название> X.Y.Z (versionCode)»: ключ задачи и что смотреть |
+| `firebase-service-account`, `firebase-workload-identity-provider` | проект `auterva-test-builds` | куда входить; менять не нужно |
 
 Выходы: `version-name`, `version-code`, `apk-name`, `apk-sha256`, `cert-sha256`, `upload-cert-sha256` (пусто без ключа загрузки),
-`artifact-name`, `release-url`, `source-archive-name` (пусто без `source-archive`), `channel-apk-count` (0 без `channel-apks`).
+`artifact-name`, `release-url`, `source-archive-name` (пусто без `source-archive`), `channel-apk-count` (0 без `channel-apks`),
+`firebase-release-url` и `firebase-testing-url` (пусто без `firebase-app-id`).
+
+### Тестовая сборка на телефон (`firebase-app-id`)
+
+До внутреннего теста Google Play сборки-кандидаты попадают на телефоны тестировщиков — прежде всего владельца —
+через Firebase App Distribution (решение владельца 01.01.2027, PLG-297). С `firebase-app-id` отдельная задача после
+сборки берёт **тот же проверенный APK**, что идёт в релиз (`<app>-X.Y.Z.apk`: подпись, пакет, версия уже сверены),
+загружает его в приложение Firebase, пишет заметку и рассылает группам `firebase-groups`. Тестировщику приходит
+письмо-приглашение, сборку он ставит из приложения Firebase App Tester. Публикация релиза (`publish`) от этого не
+зависит: можно загрузить сборку прогоном `workflow_dispatch` с `version-name` кандидата и без `publish`.
+
+```yaml
+jobs:
+  release:
+    uses: Auterva/.github/.github/workflows/android-release.yml@v1.1.0
+    with:
+      app-name: dostato
+      application-id: com.dostato.app
+      cert-sha256: "AB:CD:…"
+      release-repository: Auterva/dostato-releases
+      publish: ${{ github.ref_type == 'tag' }}
+      firebase-app-id: "1:918538791425:android:0123456789abcdef"   # Firebase → Project settings → Your apps
+      firebase-release-notes: "DST-60: экран оплаты"                # ключ задачи и что смотреть
+      # firebase-groups: owner                                     # по умолчанию — владелец
+    secrets: inherit
+```
+
+Заметка к сборке — три строки: `<app-title> X.Y.Z (versionCode)`, `firebase-release-notes`, `<репозиторий>@<коммит>`.
+Итог задачи — ссылки в summary прогона и выходах `firebase-release-url` (сборка в консоли Firebase) и
+`firebase-testing-url` (открыть сборку в App Tester — её и давать владельцу).
+
+Устройство:
+
+- проект Firebase `auterva-test-builds` («Auterva Test Builds», номер 918538791425, организация auterva.com,
+  бесплатный план Spark, без Google Analytics), владелец проекта — admin@auterva.com; группа `owner` — личная почта
+  владельца (одна);
+- вход **без ключа**: задача получает OIDC-токен прогона GitHub (`id-token: write` — вызывающий workflow его уже
+  даёт), `google-github-actions/auth` меняет его через Workload Identity Federation (пул `github`, провайдер
+  `auterva-release`) на токен сервисного аккаунта `github-app-distribution@auterva-test-builds.iam.gserviceaccount.com`
+  на 30 минут; у аккаунта одна роль — Firebase App Distribution Admin в этом проекте;
+- провайдер пускает только организацию Auterva (`repository_owner_id` 306691151) и только этот workflow
+  (`job_workflow_ref` начинается с `Auterva/.github/.github/workflows/android-release.yml@`): другой workflow
+  организации, форк или чужой репозиторий токен не получат. Ключа сервисного аккаунта нет: в организации auterva.com
+  действует политика Google «Secure by Default» `iam.managed.disableServiceAccountKeyCreation`, и ключ не нужен —
+  секретов в репозиториях и секретах Actions для App Distribution нет;
+- приложение подключается так: в консоли Firebase проекта `auterva-test-builds` → «Add app» → Android, пакет
+  `applicationId` (для тестовой сборки `.dev` — свой пакет), App ID из настроек проекта — во вход
+  `firebase-app-id`. Больше у приложения ничего не нужно.
+
+Шаги App Distribution: загрузка (`releases:upload`, ждёт обработки до 5 минут), сверка версии сборки в Firebase с
+выпуском, заметка, рассылка. Токен — только в файле заголовков на раннере, не в аргументах команд; файл удаляется в
+конце шага. Отказ API (нет прав, группа не найдена, APK отклонён) останавливает задачу с текстом ошибки; релиз
+GitHub к этому времени уже мог быть опубликован — задачи независимы.
+
+Как агенту выложить сборку и дать владельцу ссылку — справка в базе знаний владельца (`firebase-app-distribution-auterva`).
 
 ### Ссылка «последняя версия» (`latest-asset`)
 
@@ -276,14 +335,18 @@ Play, ключ приложения — нет; утечка ключа загр
 суммы, подпись APK, метаданные, Sigstore и attestation, что `hello-latest.apk` побайтно равен версионному APK, а архив
 исходников — из коммита прогона, под одним префиксом и без `.git`, у вариантов `website` и `habr` — строки в `SHA256SUMS.txt`
 без каталога, тот же сертификат, пакет и версия, метка канала, Sigstore и attestation; проверяет файлы и ссылку в черновике, затем удаляет
-его. Второй вызов — с одноразовым ключом загрузки и входом `upload-cert-sha256` (только артефакты прогона): APK должен
+его. Вне pull request первый вызов ещё загружает сборку в App Distribution (приложение `com.auterva.hello` проекта
+`auterva-test-builds`, без рассылки) и сверяет выходы `firebase-*`; ручной запуск с `app-distribution-groups: owner`
+рассылает её владельцу. Второй вызов — с одноразовым ключом загрузки и входом `upload-cert-sha256` (только артефакты прогона): APK должен
 быть подписан ключом приложения, AAB — ровно одним сертификатом, ключом загрузки; без `channel-apks` вариантов из
 `channels/` в файлах нет. Отдельная задача прогоняет
 `tests/alias-guard-test.sh` (проверки до сборки: alias, режим ключа загрузки), `tests/upload-resign-test.sh`
 (переподпись синтетического AAB) и `tests/source-archive-test.sh` (шаг архива на временных репозиториях с вложенными
 подмодулями: состав, повторяемость, незакоммиченное, ошибки, подмодули `a/b` и `a_b` в одном репозитории;
 `source-archive-script` — архив с частью подмодуля и отказы: скрипт упал, не то имя, файл вне префикса, `.git`, путь
-с `..`, нет скрипта, подмодуль не получен) и `tests/latest-release-test.sh` (последний релиз с заглушкой `gh`:
+с `..`, нет скрипта, подмодуль не получен), `tests/app-distribution-test.sh` (параметры и запросы App Distribution с
+заглушкой `curl`: загрузка, опрос операции, заметка, рассылка, токен не в аргументах; отказы — 403, APK отклонён, другая
+версия, операция не завершилась, группа не найдена, сбой сети) и `tests/latest-release-test.sh` (последний релиз с заглушкой `gh`:
 первый выпуск без предупреждения, рост `versionCode`, сбой API) и `tests/channel-apks-test.sh` (варианты по каналам на настоящих
 APK, собранных `aapt2` и подписанных одноразовыми ключами: годные, без входа, и отказы — имя, другой ключ, без подписи, только v1,
 пакет, версия, debuggable, изменённый файл, файл вне `assets/`, посторонний файл; нужен Android SDK с `build-tools` и `platforms`)
@@ -294,6 +357,8 @@ APK, собранных `aapt2` и подписанных одноразовым
 ## Версии workflow
 
 Приложения подключают `@v1`. Несовместимые изменения — новый тег `v2`; `v1` двигается только на совместимые правки.
+Кроме `v1` каждая выпущенная правка получает неподвижный тег `v1.Y.Z` (защищён тем же ruleset): его можно подключить,
+пока `v1` на неё не передвинут. `v1.1.0` — App Distribution (`firebase-app-id`, PLG-297).
 
 Теги `v*` защищены ruleset «release tags» (запрет удаления и перезаписи, исключений нет). Чтобы передвинуть `v1`
 на совместимую правку: прогнать самопроверку на новом коммите, выключить ruleset
