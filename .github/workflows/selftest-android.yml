@@ -20,6 +20,7 @@ on:
       - tests/upload-resign-test.sh
       - tests/source-archive-test.sh
       - tests/latest-release-test.sh
+      - tests/version-code-test.sh
       - tests/channel-apks-test.sh
       - tests/app-distribution-test.sh
   pull_request:
@@ -31,6 +32,7 @@ on:
       - tests/upload-resign-test.sh
       - tests/source-archive-test.sh
       - tests/latest-release-test.sh
+      - tests/version-code-test.sh
       - tests/channel-apks-test.sh
       - tests/app-distribution-test.sh
   workflow_dispatch:
@@ -68,6 +70,8 @@ jobs:
         run: bash tests/source-archive-test.sh .github/workflows/android-release.yml
       - name: последний релиз и рост versionCode, первый выпуск без ложного предупреждения (PLG-116)
         run: bash tests/latest-release-test.sh .github/workflows/android-release.yml
+      - name: versionCode с номером кандидата — -rc.N и выпуск, границы, переход со старой формулы (PLG-304)
+        run: bash tests/version-code-test.sh .github/workflows/android-release.yml
       - name: варианты APK по каналам — проверки и отказы на настоящих APK (PLG-265)
         run: bash tests/channel-apks-test.sh .github/workflows/android-release.yml
       - name: загрузка в Firebase App Distribution — параметры, запросы API и отказы (PLG-297)
@@ -159,7 +163,7 @@ jobs:
     with:
       app-name: hello
       application-id: com.auterva.hello
-      version-name: 0.1.${{ github.run_number }}-upload
+      version-name: 0.1.${{ github.run_number }}-upload.1
       cert-sha256: ${{ needs.keygen.outputs.cert-sha256 }}
       upload-cert-sha256: ${{ needs.keygen.outputs.upload-cert-sha256 }}
       working-directory: tests/fixtures/android-hello
@@ -184,7 +188,8 @@ jobs:
       ARTIFACT: ${{ needs.release-upload.outputs.artifact-name }}
       CERT: ${{ needs.release-upload.outputs.cert-sha256 }}
       UPLOAD_CERT: ${{ needs.release-upload.outputs.upload-cert-sha256 }}
-      EXPECTED_VERSION: 0.1.${{ github.run_number }}-upload
+      EXPECTED_VERSION: 0.1.${{ github.run_number }}-upload.1
+      VERSION_CODE: ${{ needs.release-upload.outputs.version-code }}
       EXPECTED_CERT: ${{ needs.keygen.outputs.cert-sha256 }}
       EXPECTED_UPLOAD_CERT: ${{ needs.keygen.outputs.upload-cert-sha256 }}
       CHANNEL_COUNT: ${{ needs.release-upload.outputs.channel-apk-count }}
@@ -196,6 +201,8 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           [[ "$APK" == "hello-$EXPECTED_VERSION.apk" ]] || fail "apk-name «$APK», ожидалось hello-$EXPECTED_VERSION.apk."
           [[ "$ARTIFACT" == "hello-$EXPECTED_VERSION-android" ]] || fail "artifact-name «$ARTIFACT», ожидалось hello-$EXPECTED_VERSION-android."
+          # Кандидат 0.1.<номер прогона>-upload.1: S = 1 (PLG-304).
+          [[ "$VERSION_CODE" == $(( 10000 + GITHUB_RUN_NUMBER * 100 + 1 )) ]] || fail "version-code «$VERSION_CODE», ожидалось $(( 10000 + GITHUB_RUN_NUMBER * 100 + 1 ))."
           [[ "$CERT" == "$EXPECTED_CERT" ]] || fail "cert-sha256 «$CERT» не совпал с ключом приложения."
           [[ "$UPLOAD_CERT" == "$EXPECTED_UPLOAD_CERT" ]] || fail "upload-cert-sha256 «$UPLOAD_CERT» не совпал с ключом загрузки."
           [[ "$CHANNEL_COUNT" == 0 ]] || fail "channel-apk-count «$CHANNEL_COUNT» без входа channel-apks — ожидалось 0."
@@ -265,6 +272,8 @@ jobs:
           [[ "$APK" == "hello-$EXPECTED_VERSION.apk" ]] || fail "apk-name «$APK», ожидалось hello-$EXPECTED_VERSION.apk."
           [[ "$ARTIFACT" == "hello-$EXPECTED_VERSION-android" ]] || fail "artifact-name «$ARTIFACT», ожидалось hello-$EXPECTED_VERSION-android."
           [[ "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]] || fail "version-code «$VERSION_CODE» пуст или не число."
+          # 0.1.<номер прогона> без суффикса: MAJOR*1000000 + MINOR*10000 + PATCH*100 + 99 (PLG-304).
+          (( VERSION_CODE == 10000 + GITHUB_RUN_NUMBER * 100 + 99 )) || fail "version-code $VERSION_CODE, ожидалось $(( 10000 + GITHUB_RUN_NUMBER * 100 + 99 ))."
           [[ "$CERT" == "$EXPECTED_CERT" ]] || fail "cert-sha256 «$CERT» не совпал с ключом прогона."
           [[ -z "$UPLOAD_CERT" ]] || fail "upload-cert-sha256 «$UPLOAD_CERT» без входа upload-cert-sha256 — ожидалось пусто."
           [[ "$SOURCE" == "github-$EXPECTED_VERSION-source.tar.gz" ]] || fail "source-archive-name «$SOURCE», ожидалось github-$EXPECTED_VERSION-source.tar.gz."

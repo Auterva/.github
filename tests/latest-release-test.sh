@@ -56,7 +56,7 @@ bad() { failed=$((failed + 1)); echo "FAIL: $1"; }
 step_run() {
   rm -rf "$tmp/runner" && mkdir -p "$tmp/runner"
   (cd "$tmp/work" && PATH="$tmp/bin:$PATH" STUB_API="$1" STUB_PREV="$2" STUB_EXISTS="${3:-0}" \
-    RELEASE_REPOSITORY=Auterva/hello-releases APP_NAME=hello VERSION_NAME=0.2.0 VERSION_CODE=6 \
+    RELEASE_REPOSITORY=Auterva/hello-releases APP_NAME=hello VERSION_NAME=0.2.0 VERSION_CODE="${VC:-6}" \
     RUNNER_TEMP="$tmp/runner" bash -e -c "$run") > "$tmp/log" 2>&1
 }
 log_has() { grep -qF -- "$1" "$tmp/log"; }
@@ -87,6 +87,12 @@ log_has 'Релизов ещё нет' && bad "500: принято за перв
 # 6. Релиз этой версии уже есть — стоп.
 if step_run 404 '' 1; then bad "повтор версии прошёл"; else ok; fi
 log_has '::error::Релиз v0.2.0 уже есть' && ok || bad "повтор версии: нет ошибки: $(cat "$tmp/log")"
+
+# 7. Последний релиз со старой формулой versionCode (MAJOR*10000 + MINOR*100 + PATCH), новый — по новой (PLG-304):
+# FamVPN v1.0.2 → 10002, кандидат 1.0.3-rc.1 → 1000301; Dostato 0.1.0 → 100, 0.1.1-rc.1 → 10101.
+if VC=1000301 step_run v1.0.2 10002; then ok; else bad "старая формула FamVPN: шаг упал: $(cat "$tmp/log")"; fi
+log_has 'Последний релиз v1.0.2, versionCode 10002 → 1000301' && ok || bad "старая формула FamVPN: нет строки о версиях: $(cat "$tmp/log")"
+if VC=10101 step_run v0.1.0 100; then ok; else bad "старая формула Dostato: шаг упал: $(cat "$tmp/log")"; fi
 
 echo "latest-release-test: прошло $pass, упало $failed"
 (( failed == 0 ))
